@@ -65,7 +65,7 @@ public final class CelestialLightVector {
         float tiltRad = (float) Math.toRadians(lat - decl);
 
         float sunAngle = level.getSunAngle(partialTick);
-        Vector3f sunDir = computeBodyDirection(sunAngle, tiltRad);
+        Vector3f sunDir = computeBodyDirection(sunAngle, tiltRad, 0.0F);
 
         float rain = level.getRainLevel(partialTick);
         float thunder = level.getThunderLevel(partialTick);
@@ -92,13 +92,13 @@ public final class CelestialLightVector {
             return INACTIVE;
         }
 
-        float elongationRad = (float) ((phase - 0.5D) * Math.PI * 2.0D);
-        float moonAngle = sunAngle + (float) Math.PI + elongationRad;
-        Vector3f moonDir = computeBodyDirection(moonAngle, tiltRad);
+        float elongationRad = (float) (-((phase - 0.5D) * Math.PI * 2.0D));
+        float moonOrbitAngle = sunAngle + (float) Math.PI;
+        Vector3f moonDir = computeBodyDirection(moonOrbitAngle, tiltRad, elongationRad);
 
         if (Float.compare(moonDir.y, 0.03F) == 1) {
             float moonHeight = Mth.clamp(moonDir.y / 0.35F, 0.0F, 1.0F);
-            float intensity = Mth.clamp(moonHeight * illumination * 0.38F * weatherAttenuation, 0.0F, 0.38F);
+            float intensity = Mth.clamp(moonHeight * illumination * 0.42F * weatherAttenuation, 0.0F, 0.42F);
             float elevDeg = (float) Math.toDegrees(Math.asin(Mth.clamp(moonDir.y, -1.0F, 1.0F)));
             return new LightState(moonDir, intensity, 0.62F, 0.74F, 0.96F, false, elevDeg);
         }
@@ -106,15 +106,16 @@ public final class CelestialLightVector {
         return INACTIVE;
     }
 
-    private static Vector3f computeBodyDirection(float angleRad, float tiltRad) {
-        float sinA = Mth.sin(angleRad);
-        float cosA = Mth.cos(angleRad);
+    private static Vector3f computeBodyDirection(float angleRad, float tiltRad, float extraXRotRad) {
+        float totalAngle = angleRad + extraXRotRad;
+        float sinA = Mth.sin(totalAngle);
+        float cosA = Mth.cos(totalAngle);
         float sinT = Mth.sin(tiltRad);
         float cosT = Mth.cos(tiltRad);
 
-        float x = -sinA;
+        float x = -sinA * cosT;
         float y = cosA * cosT;
-        float z = -cosA * sinT;
+        float z = sinT;
 
         return new Vector3f(x, y, z).normalize();
     }

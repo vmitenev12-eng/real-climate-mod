@@ -4,27 +4,44 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.BufferBuilder;
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.PoseStack;
-import com.mojang.blaze3d.vertex.VertexBuffer;
+import com.mojang.blaze3d.vertex.Tesselator;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import com.mojang.math.Axis;
 import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
-import net.minecraft.client.renderer.FogRenderer;
+import java.util.ArrayList;
+import java.util.List;
 import net.minecraft.client.renderer.GameRenderer;
-import net.minecraft.client.renderer.ShaderInstance;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 
 public final class RealStarField {
 
-    private static VertexBuffer starVbo;
+    private static final class StarPoint {
+        final float x, y, z;
+        final float halfSize;
+        final float r, g, b, a;
+
+        StarPoint(float x, float y, float z, float halfSize, float r, float g, float b, float a) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.halfSize = halfSize;
+            this.r = r;
+            this.g = g;
+            this.b = b;
+            this.a = a;
+        }
+    }
+
+    private static final List<StarPoint> STARS = new ArrayList<>(9200);
     private static boolean loaded = false;
 
     private RealStarField() {}
 
-    public static void ensureBuilt() {
+    public static void ensureLoaded() {
         if (loaded) {
             return;
         }
@@ -33,10 +50,6 @@ public final class RealStarField {
             if (in == null) {
                 return;
             }
-            BufferBuilder builder = new BufferBuilder(262144);
-            builder.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
-            int count = 0;
-
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.US_ASCII))) {
                 String line;
                 while ((line = reader.readLine()) != null) {
@@ -78,23 +91,13 @@ public final class RealStarField {
                         float y = (float) (Math.cos(decRad) * Math.cos(raRad));
                         float z = (float) -Math.sin(decRad);
 
-                        // Яркость и размер откалиброваны под радиус сферы 20.0F
-                        float brightness = (float) Math.max(0.30D, Math.min(1.0D, 1.15D - mag * 0.13D));
-                        float halfSize = (float) Math.max(0.055D, Math.min(0.18D, 0.14D - mag * 0.014D));
+                        float brightness = (float) Math.max(0.35D, Math.min(1.0D, 1.15D - mag * 0.13D));
+                        float halfSize = (float) Math.max(0.08D, Math.min(0.28D, 0.22D - mag * 0.022D));
 
-                        addStarQuad(builder, new Vector3f(x, y, z), halfSize, rgb[0], rgb[1], rgb[2], brightness);
-                        count++;
+                        STARS.add(new StarPoint(x, y, z, halfSize, rgb[0], rgb[1], rgb[2], brightness));
                     } catch (Exception ignored) {
                     }
                 }
-            }
-
-            BufferBuilder.RenderedBuffer rendered = builder.end();
-            if (count > 0) {
-                starVbo = new VertexBuffer(VertexBuffer.Usage.STATIC);
-                starVbo.bind();
-                starVbo.upload(rendered);
-                VertexBuffer.unbind();
             }
         } catch (Exception ignored) {
         }
@@ -125,29 +128,9 @@ public final class RealStarField {
         return new float[]{r, g, b};
     }
 
-    private static void addStarQuad(
-        BufferBuilder builder, Vector3f dir, float halfSize, float r, float g, float b, float alpha
-    ) {
-        Vector3f up = Math.abs(dir.y) > 0.99F ? new Vector3f(1, 0, 0) : new Vector3f(0, 1, 0);
-        Vector3f right = new Vector3f(dir).cross(up).normalize().mul(halfSize);
-        Vector3f orthoUp = new Vector3f(right).cross(dir).normalize().mul(halfSize);
-
-        // Радиус 20.0F гарантирует, что звезды НИКОГДА не обрежутся низкой дальностью прорисовки (zFar)
-        Vector3f center = new Vector3f(dir).mul(20.0F);
-        Vector3f v1 = new Vector3f(center).sub(right).sub(orthoUp);
-        Vector3f v2 = new Vector3f(center).add(right).sub(orthoUp);
-        Vector3f v3 = new Vector3f(center).add(right).add(orthoUp);
-        Vector3f v4 = new Vector3f(center).sub(right).add(orthoUp);
-
-        builder.vertex(v1.x, v1.y, v1.z).color(r, g, b, alpha).endVertex();
-        builder.vertex(v4.x, v4.y, v4.z).color(r, g, b, alpha).endVertex();
-        builder.vertex(v3.x, v3.y, v3.z).color(r, g, b, alpha).endVertex();
-        builder.vertex(v2.x, v2.y, v2.z).color(r, g, b, alpha).endVertex();
-    }
-
-    public static void render(PoseStack poseStack, Matrix4f projectionMatrix, double latDeg, double lonDeg, float starAlpha) {
-        ensureBuilt();
-        if (starVbo == null || starAlpha <= 0.01F) {
+    public static void render(PoseStack poseStack, double latDeg, double lonDeg, float starAlpha) {
+        ensureLoaded();
+        if (STARS.isEmpty() || starAlpha <= 0.01F) {
             return;
         }
 
@@ -160,20 +143,60 @@ public final class RealStarField {
         poseStack.mulPose(Axis.XP.rotationDegrees((float) latDeg));
         poseStack.mulPose(Axis.ZP.rotationDegrees((float) lstDeg));
 
-        // Отключаем туман и запись в буфер глубины, чтобы туман не съедал звезды
-        FogRenderer.setupNoFog();
-        RenderSystem.depthMask(false);
+        Matrix4f mat = poseStack.last().pose();
         RenderSystem.disableCull();
+        RenderSystem.setShader(GameRenderer::getPositionColorShader);
         RenderSystem.setShaderColor(1.0F, 1.0F, 1.0F, starAlpha);
 
-        ShaderInstance shader = GameRenderer.getPositionColorShader();
-        starVbo.bind();
-        starVbo.drawWithShader(poseStack.last().pose(), projectionMatrix, shader);
-        VertexBuffer.unbind();
+        Tesselator tesselator = Tesselator.getInstance();
+        BufferBuilder builder = tesselator.getBuilder();
+        builder.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
+
+        for (int i = 0; i < STARS.size(); i++) {
+            StarPoint s = STARS.get(i);
+            float dx = s.x;
+            float dy = s.y;
+            float dz = s.z;
+
+            // Вектор "вправо" = cross(dir, up)
+            float ux = Math.abs(dy) > 0.99F ? 1.0F : 0.0F;
+            float uy = Math.abs(dy) > 0.99F ? 0.0F : 1.0F;
+            float uz = 0.0F;
+
+            float rx = dy * uz - dz * uy;
+            float ry = dz * ux - dx * uz;
+            float rz = dx * uy - dy * ux;
+            float rLen = (float) Math.sqrt(rx * rx + ry * ry + rz * rz);
+            if (rLen < 1e-5F) {
+                continue;
+            }
+            rx = (rx / rLen) * s.halfSize;
+            ry = (ry / rLen) * s.halfSize;
+            rz = (rz / rLen) * s.halfSize;
+
+            // Вектор "вверх" = cross(right, dir)
+            float ox = ry * dz - rz * dy;
+            float oy = rz * dx - rx * dz;
+            float oz = rx * dy - ry * dx;
+            float oLen = (float) Math.sqrt(ox * ox + oy * oy + oz * oz);
+            ox = (ox / oLen) * s.halfSize;
+            oy = (oy / oLen) * s.halfSize;
+            oz = (oz / oLen) * s.halfSize;
+
+            float cx = dx * 30.0F;
+            float cy = dy * 30.0F;
+            float cz = dz * 30.0F;
+
+            builder.vertex(mat, cx - rx - ox, cy - ry - oy, cz - rz - oz).color(s.r, s.g, s.b, s.a).endVertex();
+            builder.vertex(mat, cx - rx + ox, cy - ry + oy, cz - rz + oz).color(s.r, s.g, s.b, s.a).endVertex();
+            builder.vertex(mat, cx + rx + ox, cy + ry + oy, cz + rz + oz).color(s.r, s.g, s.b, s.a).endVertex();
+            builder.vertex(mat, cx + rx - ox, cy + ry - oy, cz + rz - oz).color(s.r, s.g, s.b, s.a).endVertex();
+        }
+
+        tesselator.end();
 
         RenderSystem.setShaderColor(1.0F, 1.0F, 1.0F, 1.0F);
         RenderSystem.enableCull();
-        RenderSystem.depthMask(true);
         poseStack.popPose();
     }
 }

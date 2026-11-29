@@ -73,7 +73,6 @@ public final class RealStarField {
 
                         float[] rgb = bvToRgb((float) bv);
 
-                        // Северный полюс мира (Dec = +90°) направлен на север (-Z), Восток = +X
                         float x = (float) (Math.cos(decRad) * Math.sin(raRad));
                         float y = (float) (Math.cos(decRad) * Math.cos(raRad));
                         float z = (float) -Math.sin(decRad);
@@ -81,7 +80,7 @@ public final class RealStarField {
                         float brightness = (float) Math.max(0.22D, Math.min(1.0D, 1.08D - mag * 0.13D));
                         float halfSize = (float) Math.max(0.20D, Math.min(0.75D, 0.58D - mag * 0.065D));
 
-                        addStarQuad(builder, new Vector3f(x, y, z), halfSize, rgb, rgb, rgb, brightness);
+                        addStarQuad(builder, new Vector3f(x, y, z), halfSize, rgb[0], rgb[1], rgb[2], brightness);
                         count++;
                     } catch (Exception ignored) {
                     }
@@ -137,7 +136,6 @@ public final class RealStarField {
         Vector3f v3 = new Vector3f(center).add(right).add(orthoUp);
         Vector3f v4 = new Vector3f(center).sub(right).add(orthoUp);
 
-        // Обход против часовой стрелки (v1 -> v4 -> v3 -> v2) для видимости изнутри сферы
         builder.vertex(v1.x, v1.y, v1.z).color(r, g, b, alpha).endVertex();
         builder.vertex(v4.x, v4.y, v4.z).color(r, g, b, alpha).endVertex();
         builder.vertex(v3.x, v3.y, v3.z).color(r, g, b, alpha).endVertex();
@@ -156,9 +154,7 @@ public final class RealStarField {
         double lstDeg = (gmstDeg + lonDeg + 360.0D) % 360.0D;
 
         poseStack.pushPose();
-        // Поднимаем Северный полюс мира (-Z) над северным горизонтом на угол широты (latDeg)
         poseStack.mulPose(Axis.XP.rotationDegrees((float) latDeg));
-        // Суточное вращение неба вокруг оси мира по местному звездному времени
         poseStack.mulPose(Axis.ZP.rotationDegrees((float) lstDeg));
 
         RenderSystem.disableCull();

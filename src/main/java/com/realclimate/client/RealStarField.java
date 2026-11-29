@@ -50,13 +50,11 @@ public final class RealStarField {
                             continue;
                         }
 
-                        // RA J2000: HHMMSS.S -> радианы
                         double raH = Double.parseDouble(raStr.substring(0, 2));
                         double raM = Double.parseDouble(raStr.substring(2, 4));
                         double raS = Double.parseDouble(raStr.substring(4));
                         double raRad = Math.toRadians((raH + raM / 60.0D + raS / 3600.0D) * 15.0D);
 
-                        // Dec J2000: +DDMMSS -> радианы
                         double sign = decStr.charAt(0) == '-' ? -1.0D : 1.0D;
                         double decD = Double.parseDouble(decStr.substring(1, 3));
                         double decM = Double.parseDouble(decStr.substring(3, 5));
@@ -79,11 +77,11 @@ public final class RealStarField {
                         float y = (float) Math.sin(decRad);
                         float z = (float) (Math.cos(decRad) * Math.sin(raRad));
 
-                        // Контрастная яркость и размер, чтобы созвездия четко читались на экране
-                        float brightness = (float) Math.max(0.15D, Math.min(1.0D, Math.pow(10.0D, -0.18D * (mag - 0.5D))));
-                        float halfSize = (float) Math.max(0.16D, Math.min(0.60D, 0.42D - mag * 0.045D));
+                        // Четкая градация: звезды 1-4m хорошо видны на экране, 5-6.5m — тусклый фон
+                        float brightness = (float) Math.max(0.18D, Math.min(1.0D, 1.05D - mag * 0.14D));
+                        float halfSize = (float) Math.max(0.16D, Math.min(0.68D, 0.52D - mag * 0.06D));
 
-                        addStarQuad(builder, new Vector3f(x, y, z), halfSize, rgb[0], rgb[1], rgb[2], brightness);
+                        addStarQuad(builder, new Vector3f(x, y, z), halfSize, rgb, rgb, rgb, brightness);
                         count++;
                     } catch (Exception ignored) {
                     }
@@ -139,11 +137,10 @@ public final class RealStarField {
         Vector3f v3 = new Vector3f(center).add(right).add(orthoUp);
         Vector3f v4 = new Vector3f(center).sub(right).add(orthoUp);
 
-        // Порядок вершин повернут внутрь небесной сферы к камере игрока
         builder.vertex(v1.x, v1.y, v1.z).color(r, g, b, alpha).endVertex();
-        builder.vertex(v4.x, v4.y, v4.z).color(r, g, b, alpha).endVertex();
-        builder.vertex(v3.x, v3.y, v3.z).color(r, g, b, alpha).endVertex();
         builder.vertex(v2.x, v2.y, v2.z).color(r, g, b, alpha).endVertex();
+        builder.vertex(v3.x, v3.y, v3.z).color(r, g, b, alpha).endVertex();
+        builder.vertex(v4.x, v4.y, v4.z).color(r, g, b, alpha).endVertex();
     }
 
     public static void render(PoseStack poseStack, Matrix4f projectionMatrix, double latDeg, double lonDeg, float starAlpha) {

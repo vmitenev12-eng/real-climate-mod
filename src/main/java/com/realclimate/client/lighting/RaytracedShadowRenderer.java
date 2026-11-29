@@ -6,6 +6,7 @@ import com.mojang.blaze3d.vertex.BufferBuilder;
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.Tesselator;
+import com.mojang.blaze3d.vertex.BufferUploader;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import com.realclimate.climate.MiniBlockIntegration;
 import java.util.ArrayList;
@@ -40,6 +41,7 @@ public final class RaytracedShadowRenderer {
 
     private static final double MAX_SHADOW_DISTANCE = 48.0D;
     private static final double MAX_RAY_TRACE_DIST = 40.0D;
+    private static final BufferBuilder ISOLATED_BUILDER = new BufferBuilder(131072);
 
     private static final List<Vec3> CACHED_LIGHT_PORTALS = new ArrayList<>(64);
     private static long lastPortalScanTick = -1L;
@@ -107,8 +109,10 @@ public final class RaytracedShadowRenderer {
         RenderSystem.enablePolygonOffset();
         RenderSystem.polygonOffset(-1.5F, -4.0F);
         RenderSystem.setShader(GameRenderer::getPositionColorShader);
-                    Tesselator tesselator = Tesselator.getInstance();
-        BufferBuilder builder = tesselator.getBuilder();
+                    BufferBuilder builder = ISOLATED_BUILDER;
+if (builder.building()) {
+    builder.discard();
+}
         builder.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
         boolean hasVertices = false;
 
@@ -195,7 +199,7 @@ public final class RaytracedShadowRenderer {
         }
 
         if (hasVertices) {
-            tesselator.end();
+            BufferUploader.drawWithShader(builder.end());
         } else {
             builder.discard();
         }
@@ -288,8 +292,7 @@ public final class RaytracedShadowRenderer {
             return;
         }
 
-        Tesselator tesselator = Tesselator.getInstance();
-        BufferBuilder builder = tesselator.getBuilder();
+        BufferBuilder builder = ISOLATED_BUILDER;
         if (builder.building()) {
             builder.discard();
         }
@@ -347,7 +350,7 @@ public final class RaytracedShadowRenderer {
             }
 
             if (hasQuads) {
-                tesselator.end();
+                BufferUploader.drawWithShader(builder.end());
             } else {
                 builder.discard();
             }

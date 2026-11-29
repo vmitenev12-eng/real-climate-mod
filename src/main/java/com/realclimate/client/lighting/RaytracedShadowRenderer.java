@@ -1,4 +1,3 @@
-```java
 package com.realclimate.client.lighting;
 
 import com.mojang.blaze3d.platform.GlStateManager;
@@ -596,4 +595,3 @@ public final class RaytracedShadowRenderer {
         return true;
     }
 }
-```

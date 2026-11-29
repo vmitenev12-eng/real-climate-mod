@@ -2,11 +2,10 @@ package com.realclimate.client;
 
 import com.mojang.blaze3d.platform.NativeImage;
 import com.realclimate.RealClimate;
-import java.io.ByteArrayInputStream;
 import java.io.InputStream;
-import java.util.Base64;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.DynamicTexture;
+import net.minecraft.client.renderer.texture.SimpleTexture;
 import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraftforge.api.distmarker.Dist;
@@ -15,71 +14,113 @@ import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 
 /**
- * Подмена ванильных текстур солнца и луны. Луна строится из фото полной луны (assets/real_climate/textures/moon_albedo.b64):
- * для каждой из 8 ванильных фаз рисуется терминатор по реальной геометрии освещения, неосвещённая часть чуть подсвечена
- * (пепельный свет). Солнце — белый диск с тёплым свечением и мягкими лучами. Текстуры создаются в коде,
- * ванильная отрисовка неба не меняется; при перезагрузке ресурсов (F3+T) подмена возвращается сама в течение секунды.
- * Отключение: JVM-параметр -Drealclimate.skytex=false.
+ * Солнце и луна из ваших вырезанных фото (assets/real_climate/textures/celestial: moon.png, sun.png).
+ * Подмена ванильных текстур делается сразу при запуске (в меню), без F3+T. Пока файлов нет в моде, остаются ванильные.
+ * Луна: фазы строятся тёмной маской тени поверх чёткой текстуры, прозрачность берётся из вашего вырезанного альфа-канала
+ * (без ореола). Солнце: ваши лучи, которые «играют» (две копии с лёгким поворотом и пульсацией), цвет по прозрачности.
+ * Качество «низкое» оставляет статичные текстуры. Включение и выключение: /realclimate sky on|off|low|high.
  */
 @Mod.EventBusSubscriber(modid = RealClimate.MODID, value = Dist.CLIENT)
 public final class CelestialTextures {
-    public static final boolean ENABLED = !"false".equalsIgnoreCase(System.getProperty("realclimate.skytex"));
     private static final ResourceLocation SUN = new ResourceLocation("textures/environment/sun.png");
     private static final ResourceLocation MOON = new ResourceLocation("textures/environment/moon_phases.png");
-    /** Доля клетки, занимаемая диском луны (остальное — запас по краям). */
+    private static final String MOON_RES = "/assets/real_climate/textures/celestial/moon.png";
+    private static final String SUN_RES = "/assets/real_climate/textures/celestial/sun.png";
+    private static final int SUN_SIZE = 256;
+    private static final int MOON_CELL = 256;
+    /** Доля клетки, занимаемая диском луны; остальное — запас по краям. */
     private static final double DISC = 0.94D;
-    private static final String ALBEDO = "/assets/real_climate/textures/moon_albedo.b64";
+    private static final double[] TINT = {1.0D, 0.962D, 0.915D};
 
     private static DynamicTexture sunTex;
     private static DynamicTexture moonTex;
+    private static float[] sunAlpha;
+    private static int sunN;
     private static boolean failed;
-    private static int tick;
+    private static boolean active;
 
     private CelestialTextures() {
     }
 
     @SubscribeEvent
     public static void onClientTick(TickEvent.ClientTickEvent e) {
-        if (!ENABLED || failed || e.phase != TickEvent.Phase.END || ++tick % 20 != 0) {
+        if (e.phase != TickEvent.Phase.END || failed || !SkySettings.enabled()) {
             return;
         }
         Minecraft mc = Minecraft.getInstance();
-        if (mc.level == null) {
-            return;
-        }
         try {
+            TextureManager tm = mc.getTextureManager();
             if (sunTex == null || moonTex == null || sunTex.getPixels() == null || moonTex.getPixels() == null) {
                 build();
             }
-            TextureManager tm = mc.getTextureManager();
             if (tm.getTexture(SUN) != sunTex) {
                 tm.register(SUN, sunTex);
             }
             if (tm.getTexture(MOON) != moonTex) {
                 tm.register(MOON, moonTex);
             }
+            active = true;
+            if (SkySettings.quality() == SkySettings.HIGH && mc.level != null && sunVisible(mc)) {
+                renderSun(sunTex.getPixels(), System.nanoTime() / 1.0e9D);
+                sunTex.upload();
+            }
         } catch (Throwable t) {
             failed = true;
         }
     }
 
-    private static void build() throws Exception {
-        NativeImage albedo = loadAlbedo();
+    /** Возвращает ванильные текстуры (при выключении через команду). */
+    public static void restoreVanilla() {
+        if (!active) {
+            return;
+        }
         try {
-            sunTex = new DynamicTexture(makeSun(256));
-            moonTex = new DynamicTexture(makeMoon(albedo, 128));
+            TextureManager tm = Minecraft.getInstance().getTextureManager();
+            tm.register(SUN, new SimpleTexture(SUN));
+            tm.register(MOON, new SimpleTexture(MOON));
+        } catch (Throwable ignored) {
+            // останется текущая текстура до перезапуска
+        }
+        sunTex = null;
+        moonTex = null;
+        active = false;
+    }
+
+    private static boolean sunVisible(Minecraft mc) {
+        float tod = mc.level.getTimeOfDay(1.0F);
+        return tod < 0.30F || tod > 0.70F;
+    }
+
+    private static void build() throws Exception {
+        NativeImage moonSrc = load(MOON_RES);
+        NativeImage sunSrc = load(SUN_RES);
+        try {
+            int n = sunSrc.getWidth();
+            sunN = n;
+            sunAlpha = new float[n * n];
+            for (int y = 0; y < n; y++) {
+                for (int x = 0; x < n; x++) {
+                    sunAlpha[y * n + x] = (sunSrc.getPixelRGBA(x, y) & 255) / 255.0F;
+                }
+            }
+            NativeImage sun = new NativeImage(NativeImage.Format.RGBA, SUN_SIZE, SUN_SIZE, true);
+            renderSun(sun, 0.0D);
+            sunTex = new DynamicTexture(sun);
+            moonTex = new DynamicTexture(makeMoon(moonSrc, MOON_CELL));
         } finally {
-            albedo.close();
+            moonSrc.close();
+            sunSrc.close();
         }
         sunTex.setFilter(true, false);
         moonTex.setFilter(true, false);
     }
 
-    private static NativeImage loadAlbedo() throws Exception {
-        try (InputStream in = CelestialTextures.class.getResourceAsStream(ALBEDO)) {
-            byte[] b64 = in.readAllBytes();
-            byte[] png = Base64.getDecoder().decode(new String(b64, "US-ASCII").trim());
-            return NativeImage.read(NativeImage.Format.RGBA, new ByteArrayInputStream(png));
+    private static NativeImage load(String res) throws Exception {
+        try (InputStream in = CelestialTextures.class.getResourceAsStream(res)) {
+            if (in == null) {
+                throw new IllegalStateException("нет файла " + res);
+            }
+            return NativeImage.read(NativeImage.Format.RGBA, in);
         }
     }
 
@@ -96,87 +137,100 @@ public final class CelestialTextures {
         return (a & 255) << 24 | (b & 255) << 16 | (g & 255) << 8 | (r & 255);
     }
 
-    /** Билинейная выборка яркости альбедо (0..1) по координатам в пикселях. */
-    private static double sample(NativeImage img, double x, double y) {
-        int w = img.getWidth();
-        int h = img.getHeight();
-        x = clamp(x, 0.0D, w - 1.001D);
-        y = clamp(y, 0.0D, h - 1.001D);
+    /** Билинейная выборка канала (0 — яркость, 1 — прозрачность) исходной луны, координаты в долях 0..1. */
+    private static double sampleMoon(NativeImage img, double u, double v, int channel) {
+        double x = clamp(u * (img.getWidth() - 1), 0.0D, img.getWidth() - 1.001D);
+        double y = clamp(v * (img.getHeight() - 1), 0.0D, img.getHeight() - 1.001D);
         int x0 = (int) x;
         int y0 = (int) y;
         double fx = x - x0;
         double fy = y - y0;
-        double a = (img.getPixelRGBA(x0, y0) & 255) * (1 - fx) + (img.getPixelRGBA(x0 + 1, y0) & 255) * fx;
-        double b = (img.getPixelRGBA(x0, y0 + 1) & 255) * (1 - fx) + (img.getPixelRGBA(x0 + 1, y0 + 1) & 255) * fx;
+        int sh = channel == 0 ? 0 : 24;
+        double a = ((img.getPixelRGBA(x0, y0) >>> sh) & 255) * (1 - fx) + ((img.getPixelRGBA(x0 + 1, y0) >>> sh) & 255) * fx;
+        double b = ((img.getPixelRGBA(x0, y0 + 1) >>> sh) & 255) * (1 - fx) + ((img.getPixelRGBA(x0 + 1, y0 + 1) >>> sh) & 255) * fx;
         return (a * (1 - fy) + b * fy) / 255.0D;
     }
 
     /** Атлас фаз 4x2 (как ванильный moon_phases.png): индекс 0 — полнолуние, 4 — новолуние. */
-    private static NativeImage makeMoon(NativeImage alb, int cell) {
+    private static NativeImage makeMoon(NativeImage src, int cell) {
         NativeImage img = new NativeImage(NativeImage.Format.RGBA, cell * 4, cell * 2, true);
-        double acx = (alb.getWidth() - 1) / 2.0D;
-        double acy = (alb.getHeight() - 1) / 2.0D;
-        double ar = alb.getWidth() * 0.4812D;
         for (int idx = 0; idx < 8; idx++) {
             int col = idx % 4;
             int row = idx / 4;
             double p = ((idx + 4) % 8) / 8.0D;
-            double theta = 2.0D * Math.PI * p;
-            double cosT = Math.cos(theta);
+            double cosT = Math.cos(2.0D * Math.PI * p);
             for (int py = 0; py < cell; py++) {
                 for (int px = 0; px < cell; px++) {
                     double x = ((px + 0.5D) / cell * 2.0D - 1.0D) / DISC;
                     double y = ((py + 0.5D) / cell * 2.0D - 1.0D) / DISC;
-                    double rr = x * x + y * y;
-                    if (rr >= 1.0D) {
+                    if (x * x + y * y >= 1.12D) {
                         continue;
                     }
-                    double edge = clamp((1.0D - Math.sqrt(rr)) / 0.03D, 0.0D, 1.0D);
-                    double c = cosT * Math.sqrt(1.0D - y * y);
+                    double u = x * 0.5D + 0.5D;
+                    double v = y * 0.5D + 0.5D;
+                    if (u < 0.0D || u > 1.0D || v < 0.0D || v > 1.0D) {
+                        continue;
+                    }
+                    double alpha = sampleMoon(src, u, v, 1);
+                    if (alpha <= 0.003D) {
+                        continue;
+                    }
+                    double luma = sampleMoon(src, u, v, 0);
+                    double c = cosT * Math.sqrt(Math.max(0.0D, 1.0D - y * y));
                     double d = p < 0.5D ? x - c : -c - x;
                     double lit = smooth(d / 0.06D + 0.5D);
-                    double v = Math.pow(sample(alb, acx + x * ar, acy + y * ar), 1.1D);
-                    double bright = v * (0.05D + 0.95D * lit) * edge;
-                    int g = (int) Math.round(bright * 255.0D);
-                    img.setPixelRGBA(col * cell + px, row * cell + py, abgr(255, g, g, g));
+                    double shade = 0.04D + 0.96D * lit;
+                    int r = (int) Math.round(clamp(luma * TINT[0] * shade, 0.0D, 1.0D) * 255.0D);
+                    int g = (int) Math.round(clamp(luma * TINT[1] * shade, 0.0D, 1.0D) * 255.0D);
+                    int b = (int) Math.round(clamp(luma * TINT[2] * shade, 0.0D, 1.0D) * 255.0D);
+                    img.setPixelRGBA(col * cell + px, row * cell + py,
+                            abgr((int) Math.round(clamp(alpha, 0.0D, 1.0D) * 255.0D), r, g, b));
                 }
             }
         }
         return img;
     }
 
-    /** Солнце: белый диск, тёплое свечение и 12 мягких лучей. Прозрачность убывает к краям текстуры. */
-    private static NativeImage makeSun(int n) {
-        NativeImage img = new NativeImage(NativeImage.Format.RGBA, n, n, true);
-        double rd = 0.30D;
+    private static double sampleSun(double u, double v) {
+        int n = sunN;
+        double x = (u + 1.0D) * 0.5D * (n - 1);
+        double y = (v + 1.0D) * 0.5D * (n - 1);
+        if (x < 0.0D || y < 0.0D || x >= n - 1 || y >= n - 1) {
+            return 0.0D;
+        }
+        int x0 = (int) x;
+        int y0 = (int) y;
+        double fx = x - x0;
+        double fy = y - y0;
+        double a = sunAlpha[y0 * n + x0] * (1 - fx) + sunAlpha[y0 * n + x0 + 1] * fx;
+        double b = sunAlpha[(y0 + 1) * n + x0] * (1 - fx) + sunAlpha[(y0 + 1) * n + x0 + 1] * fx;
+        return a * (1 - fy) + b * fy;
+    }
+
+    /** Кадр солнца: две копии ваших лучей с разным поворотом и пульсацией дают живое мерцание. */
+    private static void renderSun(NativeImage dst, double t) {
+        int n = dst.getWidth();
+        double th1 = 0.09D * Math.sin(0.9D * t);
+        double s1 = 1.0D + 0.02D * Math.sin(1.7D * t);
+        double th2 = -0.07D * Math.sin(0.6D * t + 1.3D);
+        double s2 = 1.0D + 0.025D * Math.sin(1.1D * t + 0.6D);
+        double c1 = Math.cos(-th1);
+        double n1 = Math.sin(-th1);
+        double c2 = Math.cos(-th2);
+        double n2 = Math.sin(-th2);
+        double pulse = 0.94D + 0.06D * Math.sin(2.3D * t + 0.4D);
         for (int py = 0; py < n; py++) {
+            double y = (py + 0.5D) / n * 2.0D - 1.0D;
             for (int px = 0; px < n; px++) {
                 double x = (px + 0.5D) / n * 2.0D - 1.0D;
-                double y = (py + 0.5D) / n * 2.0D - 1.0D;
-                double r = Math.hypot(x, y);
-                if (r >= 1.0D) {
-                    continue;
-                }
-                double ang = Math.atan2(y, x);
-                double rays = 1.0D + 0.45D * Math.pow(Math.abs(Math.cos(6.0D * ang)), 10.0D);
-                double rg = Math.max(r, rd);
-                double glow = Math.exp(-(rg - rd) / 0.14D) * 0.85D * rays * smooth((1.0D - rg) / 0.3D);
-                double t = clamp((rg - rd) / 0.6D, 0.0D, 1.0D);
-                double cr = 255.0D;
-                double cg = 230.0D + (160.0D - 230.0D) * t;
-                double cb = 140.0D + (40.0D - 140.0D) * t;
-                double alpha = glow;
-                if (r < rd) {
-                    double w = smooth((rd - r) / 0.025D);
-                    cr = cr + (255.0D - cr) * w;
-                    cg = cg + (252.0D - cg) * w;
-                    cb = cb + (238.0D - cb) * w;
-                    alpha = glow + (1.0D - glow) * w;
-                }
-                img.setPixelRGBA(px, py, abgr((int) Math.round(clamp(alpha, 0.0D, 1.0D) * 255.0D),
-                        (int) Math.round(cr), (int) Math.round(cg), (int) Math.round(cb)));
+                double a = sampleSun((c1 * x - n1 * y) / s1, (n1 * x + c1 * y) / s1)
+                        + sampleSun((c2 * x - n2 * y) / s2, (n2 * x + c2 * y) / s2);
+                a = clamp(0.62D * a, 0.0D, 1.0D) * pulse;
+                double k = clamp((1.0D - a) * 0.9D, 0.0D, 0.6D);
+                int g = (int) Math.round(255.0D - (255.0D - 205.0D) * k);
+                int b = (int) Math.round(255.0D - (255.0D - 130.0D) * k);
+                dst.setPixelRGBA(px, py, abgr((int) Math.round(a * 255.0D), 255, g, b));
             }
         }
-        return img;
     }
 }

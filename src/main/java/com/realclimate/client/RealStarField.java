@@ -32,7 +32,6 @@ public final class RealStarField {
             if (in == null) {
                 return;
             }
-            // Используем изолированный BufferBuilder, чтобы никогда не блокировать игровой Tesselator
             BufferBuilder builder = new BufferBuilder(262144);
             builder.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
             int count = 0;
@@ -80,13 +79,13 @@ public final class RealStarField {
                         float y = (float) Math.sin(decRad);
                         float z = (float) (Math.cos(decRad) * Math.sin(raRad));
 
-                        float brightness = (float) Math.max(0.08D, Math.min(1.0D, Math.pow(10.0D, -0.22D * (mag + 0.4D))));
-                        float halfSize = (float) Math.max(0.09D, Math.min(0.45D, 0.30D - mag * 0.036D));
+                        // Контрастная яркость и размер, чтобы созвездия четко читались на экране
+                        float brightness = (float) Math.max(0.15D, Math.min(1.0D, Math.pow(10.0D, -0.18D * (mag - 0.5D))));
+                        float halfSize = (float) Math.max(0.16D, Math.min(0.60D, 0.42D - mag * 0.045D));
 
                         addStarQuad(builder, new Vector3f(x, y, z), halfSize, rgb[0], rgb[1], rgb[2], brightness);
                         count++;
                     } catch (Exception ignored) {
-                        // Пропускаем строки без координат (удаленные объекты/новые звезды в каталоге)
                     }
                 }
             }
@@ -140,10 +139,11 @@ public final class RealStarField {
         Vector3f v3 = new Vector3f(center).add(right).add(orthoUp);
         Vector3f v4 = new Vector3f(center).sub(right).add(orthoUp);
 
+        // Порядок вершин повернут внутрь небесной сферы к камере игрока
         builder.vertex(v1.x, v1.y, v1.z).color(r, g, b, alpha).endVertex();
-        builder.vertex(v2.x, v2.y, v2.z).color(r, g, b, alpha).endVertex();
-        builder.vertex(v3.x, v3.y, v3.z).color(r, g, b, alpha).endVertex();
         builder.vertex(v4.x, v4.y, v4.z).color(r, g, b, alpha).endVertex();
+        builder.vertex(v3.x, v3.y, v3.z).color(r, g, b, alpha).endVertex();
+        builder.vertex(v2.x, v2.y, v2.z).color(r, g, b, alpha).endVertex();
     }
 
     public static void render(PoseStack poseStack, Matrix4f projectionMatrix, double latDeg, double lonDeg, float starAlpha) {

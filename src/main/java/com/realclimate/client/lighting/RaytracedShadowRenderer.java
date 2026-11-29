@@ -39,9 +39,8 @@ import org.joml.Vector3f;
 @Mod.EventBusSubscriber(modid = "real_climate", value = Dist.CLIENT, bus = Mod.EventBusSubscriber.Bus.FORGE)
 public final class RaytracedShadowRenderer {
 
-    private static final double MAX_SHADOW_DISTANCE = 48.0D;
+    private static final double MAX_SHADOW_DISTANCE = 44.0D;
     private static final double MAX_RAY_TRACE_DIST = 48.0D;
-    private static final int OVAL_SEGMENTS = 14;
 
     private static final class LightPortal {
         final Vec3 origin;
@@ -58,6 +57,9 @@ public final class RaytracedShadowRenderer {
     }
 
     private static final List<LightPortal> CACHED_LIGHT_PORTALS = new ArrayList<>(72);
+    private static int lastGridX = Integer.MIN_VALUE;
+    private static int lastGridY = Integer.MIN_VALUE;
+    private static int lastGridZ = Integer.MIN_VALUE;
     private static long lastPortalScanTick = -1L;
 
     private RaytracedShadowRenderer() {}
@@ -102,11 +104,11 @@ public final class RaytracedShadowRenderer {
         CelestialLightVector.LightState light, float partialTick
     ) {
         Vector3f toLight = light.toLightDir;
-        float safeY = Math.max(0.24F, toLight.y);
+        float safeY = Math.max(0.22F, toLight.y);
         float projScaleX = -toLight.x / safeY;
         float projScaleZ = -toLight.z / safeY;
 
-        float baseShadowAlpha = Mth.clamp(light.intensity * (light.isSun ? 0.56F : 0.28F), 0.0F, 0.58F);
+        float baseShadowAlpha = Mth.clamp(light.intensity * (light.isSun ? 0.52F : 0.28F), 0.0F, 0.56F);
         if (Float.compare(baseShadowAlpha, 0.02F) != 1) {
             return;
         }
@@ -135,7 +137,7 @@ public final class RaytracedShadowRenderer {
 
         boolean hasVertices = false;
         try {
-            builder.begin(VertexFormat.Mode.TRIANGLES, DefaultVertexFormat.POSITION_COLOR);
+            builder.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
 
             AABB searchBox = new AABB(camPos, camPos).inflate(MAX_SHADOW_DISTANCE);
             for (Entity entity : level.getEntities(null, searchBox)) {
@@ -163,16 +165,16 @@ public final class RaytracedShadowRenderer {
                 box = box.move(lerpX, lerpY, lerpZ);
 
                 if (isOccludedByTerrain(level, new Vec3(entity.getX(), box.maxY + 0.2D, entity.getZ()), toLight, 24.0D)) {
-                    alpha *= 0.40F;
+                    alpha *= 0.35F;
                 }
 
-                if (emitSmoothOvalShadow(level, builder, matrix, box, projScaleX, projScaleZ, alpha, 1.08F)) {
+                if (emitSoftOctagonShadow(level, builder, matrix, box, projScaleX, projScaleZ, alpha, 1.0F)) {
                     hasVertices = true;
                 }
             }
 
             BlockPos centerPos = BlockPos.containing(camPos);
-            int radius = 18;
+            int radius = 16;
             BlockPos.MutableBlockPos mPos = new BlockPos.MutableBlockPos();
             for (int dx = -radius; dx <= radius; dx++) {
                 for (int dy = -4; dy <= 10; dy++) {
@@ -183,31 +185,32 @@ public final class RaytracedShadowRenderer {
                             continue;
                         }
 
-                        double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-                        float fade = 1.0F - Mth.clamp((float) (dist / radius), 0.0F, 1.0F);
+                        boolean isLeaves = state.getBlock() instanceof LeavesBlock;
+                        boolean isLog = state.is(BlockTags.LOGS);
+                        boolean isMini = MiniBlockIntegration.isLikelyMiniBlock(state);
 
-                        if (state.getBlock() instanceof LeavesBlock) {
-                            int hash = (mPos.getX() * 73856093) ^ (mPos.getZ() * 83492791);
-                            if ((hash & 3) == 0 && level.getBlockState(mPos.below()).isAir()) {
-                                int sky = level.getBrightness(LightLayer.SKY, mPos.above());
-                                if (Integer.compare(sky, 11) != -1) {
-                                    AABB leafBox = new AABB(
-                                        mPos.getX(), mPos.getY(), mPos.getZ(),
-                                        mPos.getX() + 1.0D, mPos.getY() + 1.0D, mPos.getZ() + 1.0D
-                                    );
-                                    float leafAlpha = baseShadowAlpha * 0.45F * fade;
-                                    if (Float.compare(leafAlpha, 0.02F) == 1) {
-                                        if (emitSmoothOvalShadow(level, builder, matrix, leafBox, projScaleX, projScaleZ, leafAlpha, 1.65F)) {
-                                            hasVertices = true;
-                                        }
-                                    }
+                        if (isLeaves) {
+                            if (((mPos.getX() + mPos.getZ()) & 1) != 0) {
+                                continue;
+                            }
+                            if (!level.getBlockState(mPos.below()).isAir()) {
+                                continue;
+                            }
+                            double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                            float fade = 1.0F - Mth.clamp((float) (dist / radius), 0.0F, 1.0F);
+                            float leafAlpha = baseShadowAlpha * 0.42F * fade;
+                            if (Float.compare(leafAlpha, 0.02F) == 1) {
+                                AABB leafBox = new AABB(
+                                    mPos.getX() - 0.2D, mPos.getY(), mPos.getZ() - 0.2D,
+                                    mPos.getX() + 1.2D, mPos.getY() + 1.0D, mPos.getZ() + 1.2D
+                                );
+                                if (emitSoftOctagonShadow(level, builder, matrix, leafBox, projScaleX, projScaleZ, leafAlpha, 1.25F)) {
+                                    hasVertices = true;
                                 }
                             }
                             continue;
                         }
 
-                        boolean isMini = MiniBlockIntegration.isLikelyMiniBlock(state);
-                        boolean isLog = state.is(BlockTags.LOGS);
                         VoxelShape collision = state.getCollisionShape(level, mPos);
                         if (!isMini && collision.isEmpty()) {
                             continue;
@@ -222,16 +225,19 @@ public final class RaytracedShadowRenderer {
                             continue;
                         }
 
+                        double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                        float fade = 1.0F - Mth.clamp((float) (dist / radius), 0.0F, 1.0F);
+
                         if (isLog) {
                             BlockState below = level.getBlockState(mPos.below());
                             if (!below.is(BlockTags.LOGS) && !below.isAir()) {
                                 AABB logBox = new AABB(
-                                    mPos.getX() + 0.08D, mPos.getY(), mPos.getZ() + 0.08D,
-                                    mPos.getX() + 0.92D, mPos.getY() + 4.0D, mPos.getZ() + 0.92D
+                                    mPos.getX() + 0.05D, mPos.getY(), mPos.getZ() + 0.05D,
+                                    mPos.getX() + 0.95D, mPos.getY() + 3.6D, mPos.getZ() + 0.95D
                                 );
                                 float treeAlpha = baseShadowAlpha * 0.85F * fade;
                                 if (Float.compare(treeAlpha, 0.02F) == 1) {
-                                    if (emitSmoothOvalShadow(level, builder, matrix, logBox, projScaleX, projScaleZ, treeAlpha, 1.45F)) {
+                                    if (emitSoftOctagonShadow(level, builder, matrix, logBox, projScaleX, projScaleZ, treeAlpha, 1.25F)) {
                                         hasVertices = true;
                                     }
                                 }
@@ -250,7 +256,7 @@ public final class RaytracedShadowRenderer {
                                 continue;
                             }
                             AABB worldBox = subBox.move(mPos.getX(), mPos.getY(), mPos.getZ());
-                            if (emitSmoothOvalShadow(level, builder, matrix, worldBox, projScaleX, projScaleZ, alpha, 1.15F)) {
+                            if (emitSoftOctagonShadow(level, builder, matrix, worldBox, projScaleX, projScaleZ, alpha, 1.05F)) {
                                 hasVertices = true;
                             }
                         }
@@ -280,7 +286,7 @@ public final class RaytracedShadowRenderer {
         }
     }
 
-    private static boolean emitSmoothOvalShadow(
+    private static boolean emitSoftOctagonShadow(
         ClientLevel level, BufferBuilder builder, Matrix4f matrix,
         AABB box, float projScaleX, float projScaleZ, float alpha, float spreadScale
     ) {
@@ -295,7 +301,7 @@ public final class RaytracedShadowRenderer {
             return false;
         }
 
-        float y = (float) (groundY + 0.028D);
+        float y = (float) (groundY + 0.032D);
         float bottomHeight = (float) Math.max(0.0D, box.minY - groundY);
         float topHeight = (float) Math.max(0.05D, box.maxY - groundY);
 
@@ -307,53 +313,53 @@ public final class RaytracedShadowRenderer {
         float cx = (float) (baseX + (bShiftX + tShiftX) * 0.5F);
         float cz = (float) (baseZ + (bShiftZ + tShiftZ) * 0.5F);
 
-        float stretchX = Math.abs(tShiftX - bShiftX) * 0.52F;
-        float stretchZ = Math.abs(tShiftZ - bShiftZ) * 0.52F;
-        float penumbra = Mth.clamp(0.28F + topHeight * 0.065F, 0.28F, 0.75F);
+        float stretchX = Math.abs(tShiftX - bShiftX) * 0.5F;
+        float stretchZ = Math.abs(tShiftZ - bShiftZ) * 0.5F;
+        float penumbra = Mth.clamp(0.28F + topHeight * 0.07F, 0.28F, 0.75F);
 
         float rx = ((float) (box.getXsize() * 0.5D) + stretchX + penumbra) * spreadScale;
         float rz = ((float) (box.getZsize() * 0.5D) + stretchZ + penumbra) * spreadScale;
 
-        float innerRx = rx * 0.52F;
-        float innerRz = rz * 0.52F;
-        float midAlpha = alpha * 0.72F;
+        float irx = rx * 0.48F;
+        float irz = rz * 0.48F;
+        float diag = 0.70710677F;
 
         float sr = 0.02F;
-        float sg = 0.03F;
-        float sb = 0.08F;
+        float sg = 0.04F;
+        float sb = 0.10F;
 
-        float step = (float) (Math.PI * 2.0D / OVAL_SEGMENTS);
-        for (int i = 0; i < OVAL_SEGMENTS; i++) {
-            float a0 = i * step;
-            float a1 = (i + 1) * step;
+        // Внутреннее мягкое ядро (2 пересекающихся квада = плавный 8-угольник без острых углов)
+        builder.vertex(matrix, cx - irx, y, cz - irz * diag).color(sr, sg, sb, alpha).endVertex();
+        builder.vertex(matrix, cx - irx, y, cz + irz * diag).color(sr, sg, sb, alpha).endVertex();
+        builder.vertex(matrix, cx + irx, y, cz + irz * diag).color(sr, sg, sb, alpha).endVertex();
+        builder.vertex(matrix, cx + irx, y, cz - irz * diag).color(sr, sg, sb, alpha).endVertex();
 
-            float c0 = Mth.cos(a0);
-            float s0 = Mth.sin(a0);
-            float c1 = Mth.cos(a1);
-            float s1 = Mth.sin(a1);
+        builder.vertex(matrix, cx - irx * diag, y, cz - irz).color(sr, sg, sb, alpha).endVertex();
+        builder.vertex(matrix, cx - irx * diag, y, cz + irz).color(sr, sg, sb, alpha).endVertex();
+        builder.vertex(matrix, cx + irx * diag, y, cz + irz).color(sr, sg, sb, alpha).endVertex();
+        builder.vertex(matrix, cx + irx * diag, y, cz - irz).color(sr, sg, sb, alpha).endVertex();
 
-            float ix0 = cx + c0 * innerRx;
-            float iz0 = cz + s0 * innerRz;
-            float ix1 = cx + c1 * innerRx;
-            float iz1 = cz + s1 * innerRz;
+        // Внешняя мягкая полутень (4 плавных лепестка с растворением в 0.0 по краям)
+        builder.vertex(matrix, cx - rx, y, cz - rz * diag).color(sr, sg, sb, 0.0F).endVertex();
+        builder.vertex(matrix, cx - rx, y, cz + rz * diag).color(sr, sg, sb, 0.0F).endVertex();
+        builder.vertex(matrix, cx - irx, y, cz + irz * diag).color(sr, sg, sb, alpha).endVertex();
+        builder.vertex(matrix, cx - irx, y, cz - irz * diag).color(sr, sg, sb, alpha).endVertex();
 
-            float ox0 = cx + c0 * rx;
-            float oz0 = cz + s0 * rz;
-            float ox1 = cx + c1 * rx;
-            float oz1 = cz + s1 * rz;
+        builder.vertex(matrix, cx + irx, y, cz - irz * diag).color(sr, sg, sb, alpha).endVertex();
+        builder.vertex(matrix, cx + irx, y, cz + irz * diag).color(sr, sg, sb, alpha).endVertex();
+        builder.vertex(matrix, cx + rx, y, cz + rz * diag).color(sr, sg, sb, 0.0F).endVertex();
+        builder.vertex(matrix, cx + rx, y, cz - rz * diag).color(sr, sg, sb, 0.0F).endVertex();
 
-            builder.vertex(matrix, cx, y, cz).color(sr, sg, sb, alpha).endVertex();
-            builder.vertex(matrix, ix0, y, iz0).color(sr, sg, sb, midAlpha).endVertex();
-            builder.vertex(matrix, ix1, y, iz1).color(sr, sg, sb, midAlpha).endVertex();
+        builder.vertex(matrix, cx - irx * diag, y, cz - irz).color(sr, sg, sb, alpha).endVertex();
+        builder.vertex(matrix, cx + irx * diag, y, cz - irz).color(sr, sg, sb, alpha).endVertex();
+        builder.vertex(matrix, cx + rx * diag, y, cz - rz).color(sr, sg, sb, 0.0F).endVertex();
+        builder.vertex(matrix, cx - rx * diag, y, cz - rz).color(sr, sg, sb, 0.0F).endVertex();
 
-            builder.vertex(matrix, ix0, y, iz0).color(sr, sg, sb, midAlpha).endVertex();
-            builder.vertex(matrix, ox0, y, oz0).color(sr, sg, sb, 0.0F).endVertex();
-            builder.vertex(matrix, ox1, y, oz1).color(sr, sg, sb, 0.0F).endVertex();
+        builder.vertex(matrix, cx - rx * diag, y, cz + rz).color(sr, sg, sb, 0.0F).endVertex();
+        builder.vertex(matrix, cx + rx * diag, y, cz + rz).color(sr, sg, sb, 0.0F).endVertex();
+        builder.vertex(matrix, cx + irx * diag, y, cz + irz).color(sr, sg, sb, alpha).endVertex();
+        builder.vertex(matrix, cx - irx * diag, y, cz + irz).color(sr, sg, sb, alpha).endVertex();
 
-            builder.vertex(matrix, ix0, y, iz0).color(sr, sg, sb, midAlpha).endVertex();
-            builder.vertex(matrix, ox1, y, oz1).color(sr, sg, sb, 0.0F).endVertex();
-            builder.vertex(matrix, ix1, y, iz1).color(sr, sg, sb, midAlpha).endVertex();
-        }
         return true;
     }
 
@@ -372,7 +378,7 @@ public final class RaytracedShadowRenderer {
             VoxelShape shape = state.getCollisionShape(level, pos);
             if (!shape.isEmpty()) {
                 double top = pos.getY() + shape.max(Direction.Axis.Y);
-                if (Double.compare(top, startY + 0.45D) != 1) {
+                if (Double.compare(top, startY + 0.35D) != 1) {
                     return top;
                 }
             }
@@ -386,18 +392,26 @@ public final class RaytracedShadowRenderer {
     ) {
         Vector3f camLook = camera.getLookVector();
         float lookDotSun = camLook.dot(light.toLightDir);
-        float viewCone = Mth.clamp((lookDotSun + 0.45F) / 1.25F, 0.12F, 1.0F);
+        float viewCone = Mth.clamp((lookDotSun + 0.65F) / 1.45F, 0.22F, 1.0F);
 
-        float angleFactor = 1.0F - Mth.clamp(Math.abs(light.toLightDir.y - 0.34F) / 0.72F, 0.0F, 0.38F);
-        float baseRayAlpha = light.intensity * angleFactor * viewCone * (light.isSun ? 0.15F : 0.08F);
-        if (Float.compare(baseRayAlpha, 0.012F) != 1) {
+        float angleFactor = 1.0F - Mth.clamp(Math.abs(light.toLightDir.y - 0.35F) / 0.75F, 0.0F, 0.38F);
+        float baseRayAlpha = light.intensity * angleFactor * viewCone * (light.isSun ? 0.14F : 0.08F);
+        if (Float.compare(baseRayAlpha, 0.01F) != 1) {
             return;
         }
 
+        int gridX = Mth.floor(camPos.x) & ~1;
+        int gridY = Mth.floor(camPos.y) & ~1;
+        int gridZ = Mth.floor(camPos.z) & ~1;
+
         long gameTick = level.getGameTime();
-        if (gameTick - lastPortalScanTick >= 6L || Long.compare(gameTick, lastPortalScanTick) == -1) {
+        boolean movedGrid = (gridX != lastGridX) || (gridY != lastGridY) || (gridZ != lastGridZ);
+        if (movedGrid || (gameTick - lastPortalScanTick >= 16L) || Long.compare(gameTick, lastPortalScanTick) == -1) {
+            lastGridX = gridX;
+            lastGridY = gridY;
+            lastGridZ = gridZ;
             lastPortalScanTick = gameTick;
-            scanLightPortals(level, camPos, light.toLightDir, light.rayDir);
+            scanLightPortals(level, gridX, gridY, gridZ, light.toLightDir, light.rayDir);
         }
 
         if (CACHED_LIGHT_PORTALS.isEmpty()) {
@@ -419,7 +433,7 @@ public final class RaytracedShadowRenderer {
         RenderSystem.disableCull();
         RenderSystem.setShader(GameRenderer::getPositionColorShader);
 
-        float timeSec = (gameTick + partialTick) * 0.05F;
+        float timeSec = (gameTick + partialTick) * 0.04F;
         boolean hasQuads = false;
         try {
             builder.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
@@ -433,7 +447,10 @@ public final class RaytracedShadowRenderer {
                     (float) (camPos.z - origin.z)
                 );
                 float distToCam = toCam.length();
-                if (Float.compare(distToCam, 1.2F) == -1) {
+                float nearCamFade = Mth.clamp((distToCam - 0.8F) / 3.0F, 0.0F, 1.0F);
+                float farCamFade = 1.0F - Mth.clamp((distToCam - 18.0F) / 8.0F, 0.0F, 1.0F);
+                float distFade = nearCamFade * farCamFade;
+                if (Float.compare(distFade, 0.02F) != 1) {
                     continue;
                 }
 
@@ -443,17 +460,17 @@ public final class RaytracedShadowRenderer {
                 }
                 side.normalize();
 
-                float shimmer = 0.85F + 0.15F * Mth.sin(timeSec * 1.2F + portal.seed + distToCam * 0.25F);
-                float peakAlpha = Mth.clamp(baseRayAlpha * shimmer, 0.0F, 0.20F);
-                if (Float.compare(peakAlpha, 0.01F) != 1) {
+                float shimmer = 0.88F + 0.12F * Mth.sin(timeSec + portal.seed);
+                float peakAlpha = Mth.clamp(baseRayAlpha * distFade * shimmer, 0.0F, 0.20F);
+                if (Float.compare(peakAlpha, 0.008F) != 1) {
                     continue;
                 }
 
                 float len = portal.maxLength;
-                float midLen = len * 0.25F;
-                float wTop = portal.halfWidth;
-                float wMid = wTop * 1.30F;
-                float wBot = wTop * 1.75F;
+                float midLen = len * 0.42F;
+                float wTop = portal.halfWidth * 0.75F;
+                float wMid = portal.halfWidth * 1.25F;
+                float wBot = portal.halfWidth * 1.75F;
 
                 float x0 = (float) origin.x;
                 float y0 = (float) origin.y;
@@ -511,27 +528,32 @@ public final class RaytracedShadowRenderer {
         builder.vertex(matrix, x1, y1, z1).color(r, g, b, a1).endVertex();
     }
 
-    private static void scanLightPortals(ClientLevel level, Vec3 camPos, Vector3f toLight, Vector3f rayDir) {
+    private static void scanLightPortals(
+        ClientLevel level, int gridX, int gridY, int gridZ,
+        Vector3f toLight, Vector3f rayDir
+    ) {
         CACHED_LIGHT_PORTALS.clear();
-        BlockPos base = BlockPos.containing(camPos);
-        int radius = 26;
+        int radius = 24;
 
         for (int dx = -radius; dx <= radius; dx += 2) {
             for (int dy = 2; dy <= 16; dy += 2) {
                 for (int dz = -radius; dz <= radius; dz += 2) {
-                    BlockPos pos = base.offset(dx, dy, dz);
+                    int wx = gridX + dx;
+                    int wy = gridY + dy;
+                    int wz = gridZ + dz;
+                    BlockPos pos = new BlockPos(wx, wy, wz);
                     BlockState state = level.getBlockState(pos);
 
                     float portalWidth = 0.0F;
                     if (MiniBlockIntegration.isLikelyMiniBlock(state)) {
                         double gap = MiniBlockIntegration.openGapRatio(level, pos, Direction.UP);
                         if (Double.compare(gap, 0.22D) == 1 && Double.compare(gap, 0.96D) == -1) {
-                            portalWidth = (float) (0.45D + gap * 0.65D);
+                            portalWidth = (float) (0.55D + gap * 0.70D);
                         }
                     } else if (state.getBlock() instanceof LeavesBlock) {
-                        int hash = (pos.getX() * 73856093) ^ (pos.getY() * 19349663) ^ (pos.getZ() * 83492791);
+                        int hash = (wx * 73856093) ^ (wy * 19349663) ^ (wz * 83492791);
                         if ((hash & 7) == 0 && level.getBlockState(pos.below()).isAir()) {
-                            portalWidth = 0.72F;
+                            portalWidth = 0.95F;
                         }
                     } else if (state.isAir()) {
                         BlockState n = level.getBlockState(pos.north());
@@ -550,11 +572,11 @@ public final class RaytracedShadowRenderer {
                         boolean wSolid = w.isSolidRender(level, pos.west());
                         boolean roofAbove = level.getBlockState(pos.above()).isSolidRender(level, pos.above());
 
-                        int hash = (pos.getX() * 297121507) ^ (pos.getY() * 1618033) ^ (pos.getZ() * 433494437);
+                        int hash = (wx * 297121507) ^ (wy * 1618033) ^ (wz * 433494437);
                         if (nearCanopy && (hash & 3) == 0) {
-                            portalWidth = 0.85F;
+                            portalWidth = 1.15F;
                         } else if ((nSolid && sSolid) || (eSolid && wSolid) || (roofAbove && (nSolid || sSolid || eSolid || wSolid))) {
-                            portalWidth = 0.78F;
+                            portalWidth = 0.95F;
                         }
                     }
 
@@ -562,17 +584,17 @@ public final class RaytracedShadowRenderer {
                         continue;
                     }
 
-                    Vec3 origin = Vec3.atCenterOf(pos);
+                    Vec3 origin = new Vec3(wx + 0.5D, wy + 0.5D, wz + 0.5D);
                     if (isOccludedByTerrain(level, origin, toLight, MAX_RAY_TRACE_DIST)) {
                         continue;
                     }
 
-                    float beamLen = measureBeamLength(level, origin, rayDir, 28.0F);
-                    if (Float.compare(beamLen, 2.5F) == -1) {
+                    float beamLen = measureBeamLength(level, origin, rayDir, 26.0F);
+                    if (Float.compare(beamLen, 3.0F) == -1) {
                         continue;
                     }
 
-                    float seed = (pos.getX() * 0.7F + pos.getZ() * 1.3F);
+                    float seed = (wx * 0.7F + wz * 1.3F);
                     CACHED_LIGHT_PORTALS.add(new LightPortal(origin, portalWidth, beamLen, seed));
                     if (CACHED_LIGHT_PORTALS.size() >= 72) {
                         return;

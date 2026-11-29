@@ -211,7 +211,6 @@ public final class RaytracedShadowRenderer {
             } catch (Exception ignored) {
             }
         }
-        }
 
         RenderSystem.disablePolygonOffset();
         RenderSystem.enableCull();

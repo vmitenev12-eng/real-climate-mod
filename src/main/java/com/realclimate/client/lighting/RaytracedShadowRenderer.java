@@ -149,34 +149,40 @@ public final class RaytracedShadowRenderer {
         BlockPos centerPos = BlockPos.containing(camPos);
         int miniRadius = 18;
         BlockPos.MutableBlockPos mPos = new BlockPos.MutableBlockPos();
-        for (int dx = -miniRadius; dx <= miniRadius; dx++) {
+            for (int dx = -miniRadius; dx <= miniRadius; dx++) {
             for (int dy = -6; dy <= 10; dy++) {
-                for (int dz = -miniRadius; dz <= miniRadius; dz++) {
+            for (int dz = -miniRadius; dz <= miniRadius; dz++) {
                     mPos.set(centerPos.getX() + dx, centerPos.getY() + dy, centerPos.getZ() + dz);
                     BlockState state = level.getBlockState(mPos);
-                    if (state.isAir()) {
+                    if (state.isAir() || !state.getFluidState().isEmpty()) {
                         continue;
                     }
-                    if (!MiniBlockIntegration.isLikelyMiniBlock(state) && state.isCollisionShapeFullBlock(level, mPos)) {
+                    boolean isMini = MiniBlockIntegration.isLikelyMiniBlock(state);
+                    if (!isMini && state.isCollisionShapeFullBlock(level, mPos)) {
                         continue;
                     }
                     VoxelShape shape = state.getShape(level, mPos);
                     if (shape.isEmpty()) {
                         continue;
                     }
-                    if (level.getBrightness(LightLayer.SKY, mPos.above()) < 10) {
+                    double shapeHeight = shape.max(Direction.Axis.Y) - shape.min(Direction.Axis.Y);
+                    if (!isMini && Double.compare(shapeHeight, 0.25D) == -1) {
+                        continue;
+                    }
+                    int skyLight = level.getBrightness(LightLayer.SKY, mPos.above());
+                    if (skyLight != 15 && skyLight != 14 && skyLight != 13 && skyLight != 12 && skyLight != 11 && skyLight != 10) {
                         continue;
                     }
 
                     double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
                     float fade = 1.0F - Mth.clamp((float) (dist / miniRadius), 0.0F, 1.0F);
                     float alpha = baseShadowAlpha * 0.85F * fade;
-                    if (alpha <= 0.02F) {
+                    if (Float.compare(alpha, 0.02F) != 1) {
                         continue;
                     }
 
                     for (AABB subBox : shape.toAabbs()) {
-                        if (subBox.getXsize() < 0.06D && subBox.getZsize() < 0.06D) {
+                        if (Double.compare(subBox.getYsize(), 0.15D) == -1) {
                             continue;
                         }
                         AABB worldBox = subBox.move(mPos.getX(), mPos.getY(), mPos.getZ());
@@ -262,18 +268,18 @@ public final class RaytracedShadowRenderer {
         return Double.NaN;
     }
 
-    private static void renderVolumetricLightShafts(
+        private static void renderVolumetricLightShafts(
         ClientLevel level, Vec3 camPos, Camera camera, Matrix4f matrix,
         CelestialLightVector.LightState light
     ) {
         float angleFactor = 1.0F - Mth.clamp(Math.abs(light.toLightDir.y - 0.42F) / 0.58F, 0.0F, 0.75F);
         float rayAlpha = light.intensity * angleFactor * (light.isSun ? 0.14F : 0.08F);
-        if (rayAlpha <= 0.012F) {
+        if (Float.compare(rayAlpha, 0.012F) != 1) {
             return;
         }
 
         long gameTick = level.getGameTime();
-        if (gameTick - lastPortalScanTick >= 5L || gameTick < lastPortalScanTick) {
+        if (gameTick - lastPortalScanTick >= 5L || Long.compare(gameTick, lastPortalScanTick) == -1) {
             lastPortalScanTick = gameTick;
             scanLightPortals(level, camPos, light.toLightDir);
         }
@@ -282,64 +288,80 @@ public final class RaytracedShadowRenderer {
             return;
         }
 
+        Tesselator tesselator = Tesselator.getInstance();
+        BufferBuilder builder = tesselator.getBuilder();
+        if (builder.building()) {
+            builder.discard();
+        }
+
         RenderSystem.enableBlend();
         RenderSystem.blendFunc(GlStateManager.SourceFactor.SRC_ALPHA, GlStateManager.DestFactor.ONE);
         RenderSystem.depthMask(false);
         RenderSystem.disableCull();
         RenderSystem.setShader(GameRenderer::getPositionColorShader);
 
-        Tesselator tesselator = Tesselator.getInstance();
-        BufferBuilder builder = tesselator.getBuilder();
-        builder.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
+        boolean hasQuads = false;
+        try {
+            builder.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
 
-        Vector3f rayDir = light.rayDir;
-        Vector3f camLook = camera.getLookVector();
-        float shaftLength = 14.0F;
-        float shaftHalfWidth = 0.65F;
+            Vector3f rayDir = light.rayDir;
+            Vector3f camLook = camera.getLookVector();
+            float shaftLength = 14.0F;
+            float shaftHalfWidth = 0.65F;
 
-        for (Vec3 portal : CACHED_LIGHT_PORTALS) {
-            Vector3f toCam = new Vector3f(
-                (float) (camPos.x - portal.x),
-                (float) (camPos.y - portal.y),
-                (float) (camPos.z - portal.z)
-            );
-            Vector3f side = new Vector3f(rayDir).cross(toCam);
-            if (side.lengthSquared() < 1e-5F) {
-                side.set(rayDir).cross(camLook);
+            for (Vec3 portal : CACHED_LIGHT_PORTALS) {
+                Vector3f toCam = new Vector3f(
+                    (float) (camPos.x - portal.x),
+                    (float) (camPos.y - portal.y),
+                    (float) (camPos.z - portal.z)
+                );
+                Vector3f side = new Vector3f(rayDir).cross(toCam);
+                if (Float.compare(side.lengthSquared(), 1e-5F) == -1) {
+                    side.set(rayDir).cross(camLook);
+                }
+                if (Float.compare(side.lengthSquared(), 1e-5F) == -1) {
+                    continue;
+                }
+                side.normalize().mul(shaftHalfWidth);
+
+                float viewAlign = Mth.clamp(-camLook.dot(rayDir) * 0.5F + 0.5F, 0.35F, 1.35F);
+                float alphaTop = Mth.clamp(rayAlpha * viewAlign, 0.0F, 0.28F);
+
+                float x0 = (float) portal.x;
+                float y0 = (float) portal.y;
+                float z0 = (float) portal.z;
+
+                float x1 = x0 + rayDir.x * shaftLength;
+                float y1 = y0 + rayDir.y * shaftLength;
+                float z1 = z0 + rayDir.z * shaftLength;
+
+                builder.vertex(matrix, x0 - side.x, y0 - side.y, z0 - side.z)
+                    .color(light.r, light.g, light.b, alphaTop).endVertex();
+                builder.vertex(matrix, x0 + side.x, y0 + side.y, z0 + side.z)
+                    .color(light.r, light.g, light.b, alphaTop).endVertex();
+                builder.vertex(matrix, x1 + side.x * 1.35F, y1 + side.y * 1.35F, z1 + side.z * 1.35F)
+                    .color(light.r, light.g, light.b, 0.0F).endVertex();
+                builder.vertex(matrix, x1 - side.x * 1.35F, y1 - side.y * 1.35F, z1 - side.z * 1.35F)
+                    .color(light.r, light.g, light.b, 0.0F).endVertex();
+                hasQuads = true;
             }
-            if (side.lengthSquared() < 1e-5F) {
-                continue;
+
+            if (hasQuads) {
+                tesselator.end();
+            } else {
+                builder.discard();
             }
-            side.normalize().mul(shaftHalfWidth);
-
-            float viewAlign = Mth.clamp(-camLook.dot(rayDir) * 0.5F + 0.5F, 0.35F, 1.35F);
-            float alphaTop = Mth.clamp(rayAlpha * viewAlign, 0.0F, 0.28F);
-
-            float x0 = (float) portal.x;
-            float y0 = (float) portal.y;
-            float z0 = (float) portal.z;
-
-            float x1 = x0 + rayDir.x * shaftLength;
-            float y1 = y0 + rayDir.y * shaftLength;
-            float z1 = z0 + rayDir.z * shaftLength;
-
-            builder.vertex(matrix, x0 - side.x, y0 - side.y, z0 - side.z)
-                .color(light.r, light.g, light.b, alphaTop).endVertex();
-            builder.vertex(matrix, x0 + side.x, y0 + side.y, z0 + side.z)
-                .color(light.r, light.g, light.b, alphaTop).endVertex();
-            builder.vertex(matrix, x1 + side.x * 1.35F, y1 + side.y * 1.35F, z1 + side.z * 1.35F)
-                .color(light.r, light.g, light.b, 0.0F).endVertex();
-            builder.vertex(matrix, x1 - side.x * 1.35F, y1 - side.y * 1.35F, z1 - side.z * 1.35F)
-                .color(light.r, light.g, light.b, 0.0F).endVertex();
+        } finally {
+            if (builder.building()) {
+                builder.discard();
+            }
+            RenderSystem.enableCull();
+            RenderSystem.depthMask(true);
+            RenderSystem.defaultBlendFunc();
+            RenderSystem.disableBlend();
         }
-
-        tesselator.end();
-
-        RenderSystem.enableCull();
-        RenderSystem.depthMask(true);
-        RenderSystem.defaultBlendFunc();
-        RenderSystem.disableBlend();
     }
+
 
     private static void scanLightPortals(ClientLevel level, Vec3 camPos, Vector3f toLight) {
         CACHED_LIGHT_PORTALS.clear();

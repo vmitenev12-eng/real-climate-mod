@@ -91,7 +91,37 @@ public final class RaytracedShadowRenderer {
 
         float baseShadowAlpha = Mth.clamp(light.intensity * (light.isSun ? 0.46F : 0.28F), 0.0F, 0.50F);
                 
-        if (baseShadowAlpha  MAX_SHADOW_DISTANCE * MAX_SHADOW_DISTANCE) {
+                if (Float.compare(baseShadowAlpha, 0.02F) != 1) {
+            return;
+        }
+
+        RenderSystem.enableBlend();
+        RenderSystem.blendFuncSeparate(
+            GlStateManager.SourceFactor.SRC_ALPHA,
+            GlStateManager.DestFactor.ONE_MINUS_SRC_ALPHA,
+            GlStateManager.SourceFactor.ONE,
+            GlStateManager.DestFactor.ZERO
+        );
+        RenderSystem.depthMask(false);
+        RenderSystem.disableCull();
+        RenderSystem.enablePolygonOffset();
+        RenderSystem.polygonOffset(-1.5F, -4.0F);
+        RenderSystem.setShader(GameRenderer::getPositionColorShader);
+                    Tesselator tesselator = Tesselator.getInstance();
+        BufferBuilder builder = tesselator.getBuilder();
+        builder.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
+        boolean hasVertices = false;
+
+        AABB searchBox = new AABB(camPos, camPos).inflate(MAX_SHADOW_DISTANCE);
+        for (Entity entity : level.getEntities(null, searchBox)) {
+            if (entity == viewer && Minecraft.getInstance().options.getCameraType().isFirstPerson()) {
+                continue;
+            }
+            if (entity.isInvisible()) {
+                continue;
+            }
+            double distSq = entity.distanceToSqr(camPos);
+            if (Double.compare(distSq, MAX_SHADOW_DISTANCE * MAX_SHADOW_DISTANCE) == 1) {
                 continue;
             }
 

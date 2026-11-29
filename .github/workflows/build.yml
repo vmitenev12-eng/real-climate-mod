@@ -30,9 +30,14 @@ jobs:
       - name: Download Yale Bright Star Catalog (BSC5)
         run: |
           mkdir -p src/main/resources/assets/real_climate/sky
-          curl -fL "https://unistra.fr" -o bsc5.gz
-          gunzip -c bsc5.gz > src/main/resources/assets/real_climate/sky/bsc5.dat
-          rm -f bsc5.gz
+          curl -fL "https://unistra.fr" -o bsc5.tmp
+          if file bsc5.tmp | grep -q gzip; then
+            gunzip -c bsc5.tmp > src/main/resources/assets/real_climate/sky/bsc5.dat
+          else
+            mv bsc5.tmp src/main/resources/assets/real_climate/sky/bsc5.dat
+          fi
+          rm -f bsc5.tmp
+          head -n 2 src/main/resources/assets/real_climate/sky/bsc5.dat
 
       - name: Build and reobfuscate mod
         run: gradle build reobfJar --no-daemon --stacktrace

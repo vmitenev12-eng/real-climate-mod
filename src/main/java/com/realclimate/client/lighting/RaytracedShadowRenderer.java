@@ -90,6 +90,7 @@ public final class RaytracedShadowRenderer {
         float projScaleZ = -toLight.z / safeY;
 
         float baseShadowAlpha = Mth.clamp(light.intensity * (light.isSun ? 0.46F : 0.28F), 0.0F, 0.50F);
+                
         if (baseShadowAlpha  MAX_SHADOW_DISTANCE * MAX_SHADOW_DISTANCE) {
                 continue;
             }

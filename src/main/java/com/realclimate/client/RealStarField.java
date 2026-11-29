@@ -4,7 +4,6 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.BufferBuilder;
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.PoseStack;
-import com.mojang.blaze3d.vertex.Tesselator;
 import com.mojang.blaze3d.vertex.VertexBuffer;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import com.mojang.math.Axis;
@@ -33,9 +32,10 @@ public final class RealStarField {
             if (in == null) {
                 return;
             }
-            Tesselator tesselator = Tesselator.getInstance();
-            BufferBuilder builder = tesselator.getBuilder();
+            // Используем изолированный BufferBuilder, чтобы никогда не блокировать игровой Tesselator
+            BufferBuilder builder = new BufferBuilder(262144);
             builder.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
+            int count = 0;
 
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.US_ASCII))) {
                 String line;
@@ -43,63 +43,65 @@ public final class RealStarField {
                     if (line.length() < 107) {
                         continue;
                     }
-                    String raStr = line.substring(75, 83).trim();
-                    String decStr = line.substring(83, 90).trim();
-                    String magStr = line.substring(102, 107).trim();
-                    if (raStr.isEmpty() || decStr.isEmpty() || magStr.isEmpty()) {
-                        continue;
-                    }
-
-                    // RA J2000: HHMMSS.S -> радианы
-                    double raH = Double.parseDouble(raStr.substring(0, 2));
-                    double raM = Double.parseDouble(raStr.substring(2, 4));
-                    double raS = Double.parseDouble(raStr.substring(4));
-                    double raRad = Math.toRadians((raH + raM / 60.0D + raS / 3600.0D) * 15.0D);
-
-                    // Dec J2000: +DDMMSS -> радианы
-                    double sign = decStr.charAt(0) == '-' ? -1.0D : 1.0D;
-                    double decD = Double.parseDouble(decStr.substring(1, 3));
-                    double decM = Double.parseDouble(decStr.substring(3, 5));
-                    double decS = Double.parseDouble(decStr.substring(5));
-                    double decRad = Math.toRadians(sign * (decD + decM / 60.0D + decS / 3600.0D));
-
-                    double mag = Double.parseDouble(magStr);
-
-                    // Показатель цвета B-V (колонки 109-114)
-                    double bv = 0.0D;
-                    if (line.length() >= 114) {
-                        String bvStr = line.substring(109, 114).trim();
-                        if (!bvStr.isEmpty()) {
-                            bv = Double.parseDouble(bvStr);
+                    try {
+                        String raStr = line.substring(75, 83).trim();
+                        String decStr = line.substring(83, 90).trim();
+                        String magStr = line.substring(102, 107).trim();
+                        if (raStr.length() < 6 || decStr.length() < 7 || magStr.isEmpty()) {
+                            continue;
                         }
+
+                        // RA J2000: HHMMSS.S -> радианы
+                        double raH = Double.parseDouble(raStr.substring(0, 2));
+                        double raM = Double.parseDouble(raStr.substring(2, 4));
+                        double raS = Double.parseDouble(raStr.substring(4));
+                        double raRad = Math.toRadians((raH + raM / 60.0D + raS / 3600.0D) * 15.0D);
+
+                        // Dec J2000: +DDMMSS -> радианы
+                        double sign = decStr.charAt(0) == '-' ? -1.0D : 1.0D;
+                        double decD = Double.parseDouble(decStr.substring(1, 3));
+                        double decM = Double.parseDouble(decStr.substring(3, 5));
+                        double decS = Double.parseDouble(decStr.substring(5));
+                        double decRad = Math.toRadians(sign * (decD + decM / 60.0D + decS / 3600.0D));
+
+                        double mag = Double.parseDouble(magStr);
+
+                        double bv = 0.0D;
+                        if (line.length() >= 114) {
+                            String bvStr = line.substring(109, 114).trim();
+                            if (!bvStr.isEmpty()) {
+                                bv = Double.parseDouble(bvStr);
+                            }
+                        }
+
+                        float[] rgb = bvToRgb((float) bv);
+
+                        float x = (float) (Math.cos(decRad) * Math.cos(raRad));
+                        float y = (float) Math.sin(decRad);
+                        float z = (float) (Math.cos(decRad) * Math.sin(raRad));
+
+                        float brightness = (float) Math.max(0.08D, Math.min(1.0D, Math.pow(10.0D, -0.22D * (mag + 0.4D))));
+                        float halfSize = (float) Math.max(0.09D, Math.min(0.45D, 0.30D - mag * 0.036D));
+
+                        addStarQuad(builder, new Vector3f(x, y, z), halfSize, rgb[0], rgb[1], rgb[2], brightness);
+                        count++;
+                    } catch (Exception ignored) {
+                        // Пропускаем строки без координат (удаленные объекты/новые звезды в каталоге)
                     }
-
-                    float[] rgb = bvToRgb((float) bv);
-
-                    // Экваториальные координаты (RA, Dec) -> 3D вектор на небесной сфере
-                    float x = (float) (Math.cos(decRad) * Math.cos(raRad));
-                    float y = (float) Math.sin(decRad);
-                    float z = (float) (Math.cos(decRad) * Math.sin(raRad));
-
-                    // Яркость и размер по звездной величине (тусклые звезды 5-6.5m едва заметны без зума)
-                    float brightness = (float) Math.max(0.08D, Math.min(1.0D, Math.pow(10.0D, -0.22D * (mag + 0.4D))));
-                    float halfSize = (float) Math.max(0.09D, Math.min(0.45D, 0.30D - mag * 0.036D));
-
-                    addStarQuad(builder, new Vector3f(x, y, z), halfSize, rgb[0], rgb[1], rgb[2], brightness);
                 }
             }
 
-            starVbo = new VertexBuffer(VertexBuffer.Usage.STATIC);
-            starVbo.bind();
-            starVbo.upload(builder.end());
-            VertexBuffer.unbind();
+            BufferBuilder.RenderedBuffer rendered = builder.end();
+            if (count > 0) {
+                starVbo = new VertexBuffer(VertexBuffer.Usage.STATIC);
+                starVbo.bind();
+                starVbo.upload(rendered);
+                VertexBuffer.unbind();
+            }
         } catch (Exception ignored) {
         }
     }
 
-    /**
-     * Перевод астрономического индекса цвета B-V в реалистичный оттенок звезды.
-     */
     private static float[] bvToRgb(float bv) {
         bv = Math.max(-0.4F, Math.min(2.0F, bv));
         float r, g, b;
@@ -150,16 +152,13 @@ public final class RealStarField {
             return;
         }
 
-        // Вычисляем гринвичское (GMST) и местное звездное время (LST) на текущий момент
         double jd = System.currentTimeMillis() / 86_400_000.0D + 2440587.5D;
         double d = jd - 2451545.0D;
         double gmstDeg = (280.46061837D + 360.98564736629D * d) % 360.0D;
         double lstDeg = (gmstDeg + lonDeg + 360.0D) % 360.0D;
 
         poseStack.pushPose();
-        // Ставим небесный полюс строго на север на высоте широты игрока (latDeg)
         poseStack.mulPose(Axis.XP.rotationDegrees((float) (90.0D - latDeg)));
-        // Вращаем небесную сферу вокруг оси мира по местному звездному времени
         poseStack.mulPose(Axis.YP.rotationDegrees((float) -lstDeg));
 
         RenderSystem.setShaderColor(1.0F, 1.0F, 1.0F, starAlpha);

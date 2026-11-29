@@ -2,7 +2,9 @@ package com.realclimate.mixin;
 
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.VertexBuffer;
 import com.mojang.math.Axis;
+import com.realclimate.client.RealStarField;
 import com.realclimate.client.SkySettings;
 import com.realclimate.climate.ClimateConfig;
 import com.realclimate.climate.Geo;
@@ -11,12 +13,15 @@ import java.time.LocalDate;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.LevelRenderer;
+import net.minecraft.client.renderer.ShaderInstance;
 import net.minecraft.util.Mth;
+import org.joml.Matrix3f;
 import org.joml.Matrix4f;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.Slice;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
@@ -90,7 +95,7 @@ public class MixinLevelRenderer {
     }
 
     /**
-     * 3. Наклоняем плоскость светил строго ОДИН раз (ordinal = 0 после YP(-90)) до вращения по времени суток.
+     * 3. Наклоняем плоскость светил строго один раз до вращения по времени суток.
      */
     @Inject(
         method = "renderSky",
@@ -124,7 +129,7 @@ public class MixinLevelRenderer {
 
     /**
      * 4. Ставим луну на реальный угловой отрыв от солнца (чтобы она появлялась днем в четвертях)
-     * и приглушаем её яркость на светлом небе, чтобы не выжигались кратеры.
+     * и приглушаем её яркость на светлом небе.
      */
     @Inject(
         method = "renderSky",
@@ -157,7 +162,42 @@ public class MixinLevelRenderer {
     }
 
     /**
-     * 5. Восстанавливаем матрицу и белый цвет шейдера после завершения рендера неба.
+     * 5. Подменяем ванильные случайные звезды на реальную небесную сферу BSC5 (9 096 звезд).
+     */
+    @Redirect(
+        method = "renderSky",
+        at = @At(
+            value = "INVOKE",
+            target = "Lcom/mojang/blaze3d/vertex/VertexBuffer;drawWithShader(Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;Lnet/minecraft/client/renderer/ShaderInstance;)V",
+            ordinal = 1
+        )
+    )
+    private void realclimate$renderRealStars(
+        VertexBuffer instance, Matrix4f modelViewMatrix, Matrix4f projectionMatrix, ShaderInstance shader,
+        PoseStack poseStack, Matrix4f projMat, float partialTick, Camera camera, boolean isFoggy, Runnable skyFogSetup
+    ) {
+        if (!SkySettings.enabled()) {
+            instance.drawWithShader(modelViewMatrix, projectionMatrix, shader);
+            return;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null || mc.level == null) {
+            return;
+        }
+        float starAlpha = mc.level.getStarBrightness(partialTick) * (1.0F - mc.level.getRainLevel(partialTick));
+        if (starAlpha <= 0.01F) {
+            return;
+        }
+        double lat = Geo.latitude(mc.player.getZ(), ClimateConfig.scale());
+        double lon = Geo.longitude(mc.player.getX(), ClimateConfig.scale());
+
+        PoseStack cleanStack = new PoseStack();
+        cleanStack.mulPoseMatrix(camera.rotation().invert(new Matrix3f()).get(new Matrix4f()));
+        RealStarField.render(cleanStack, projectionMatrix, lat, lon, starAlpha);
+    }
+
+    /**
+     * 6. Восстанавливаем матрицу и белый цвет шейдера после завершения рендера неба.
      */
     @Inject(method = "renderSky", at = @At("RETURN"))
     private void realclimate$popSkyMatrix(

@@ -50,7 +50,7 @@ public final class WaterReflectionRenderer {
         CelestialLightVector.LightState light = CelestialLightVector.compute(event.getPartialTick());
 
         int renderChunks = mc.options.getEffectiveRenderDistance();
-        int radius = Mth.clamp(renderChunks * 7, 36, 96);
+        int radius = Mth.clamp(renderChunks * 6, 32, 80);
 
         Vec3 skyColor = level.getSkyColor(camPos, event.getPartialTick());
         float skyR = Mth.clamp((float) skyColor.x * 1.15F + 0.08F, 0.05F, 0.85F);
@@ -76,21 +76,21 @@ public final class WaterReflectionRenderer {
         RenderSystem.depthMask(false);
         RenderSystem.disableCull();
         RenderSystem.enablePolygonOffset();
-        RenderSystem.polygonOffset(-2.0F, -8.0F);
+        RenderSystem.polygonOffset(-3.5F, -14.0F);
         RenderSystem.setShader(GameRenderer::getPositionColorShader);
 
-        float timeSec = (level.getGameTime() + event.getPartialTick()) * 0.08F;
-        int baseX = Mth.floor(camPos.x) & ~1;
+        float timeSec = (level.getGameTime() + event.getPartialTick()) * 0.07F;
+        int baseX = Mth.floor(camPos.x);
         int baseY = Mth.floor(camPos.y);
-        int baseZ = Mth.floor(camPos.z) & ~1;
+        int baseZ = Mth.floor(camPos.z);
 
         boolean hasQuads = false;
         BlockPos.MutableBlockPos mPos = new BlockPos.MutableBlockPos();
         try {
             builder.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
 
-            for (int dx = -radius; dx <= radius; dx += 2) {
-                for (int dz = -radius; dz <= radius; dz += 2) {
+            for (int dx = -radius; dx <= radius; dx++) {
+                for (int dz = -radius; dz <= radius; dz++) {
                     int wx = baseX + dx;
                     int wz = baseZ + dz;
 
@@ -105,40 +105,45 @@ public final class WaterReflectionRenderer {
                         continue;
                     }
 
-                    float y = waterY + 0.905F;
-                    double toCamX = camPos.x - (wx + 1.0D);
+                    float shoreFade = computeShoreFade(level, mPos, wx, waterY, wz);
+                    if (Float.compare(shoreFade, 0.05F) == -1) {
+                        continue;
+                    }
+
+                    float y = waterY + 0.896F;
+                    double toCamX = camPos.x - (wx + 0.5D);
                     double toCamY = camPos.y - y;
-                    double toCamZ = camPos.z - (wz + 1.0D);
+                    double toCamZ = camPos.z - (wz + 0.5D);
                     double distSq = toCamX * toCamX + toCamY * toCamY + toCamZ * toCamZ;
-                    if (Double.compare(distSq, radius * radius) == 1 || Double.compare(toCamY, 0.05D) == -1) {
+                    if (Double.compare(distSq, radius * radius) == 1 || Double.compare(toCamY, 0.08D) == -1) {
                         continue;
                     }
 
                     float dist = (float) Math.sqrt(distSq);
                     float distFade = 1.0F - Mth.clamp(dist / radius, 0.0F, 1.0F);
-                    float cosTheta = Mth.clamp((float) (toCamY / Math.max(0.2D, dist)), 0.0F, 1.0F);
+                    float cosTheta = Mth.clamp((float) (toCamY / Math.max(0.25D, dist)), 0.0F, 1.0F);
                     float fresnel = (float) Math.pow(1.0F - cosTheta, 3.0D);
 
-                    float wave = Mth.sin(timeSec + wx * 0.45F + wz * 0.35F) * 0.5F
-                        + Mth.cos(timeSec * 0.8F - wx * 0.30F + wz * 0.50F) * 0.5F;
+                    float wave = Mth.sin(timeSec + wx * 0.42F + wz * 0.34F) * 0.5F
+                        + Mth.cos(timeSec * 0.85F - wx * 0.28F + wz * 0.48F) * 0.5F;
 
-                    float reflAlpha = fresnel * distFade * (0.22F + 0.04F * wave);
+                    float reflAlpha = fresnel * distFade * shoreFade * (0.18F + 0.03F * wave);
 
                     float specAlpha = 0.0F;
                     if (light.isActive()) {
                         Vector3f vDir = new Vector3f((float) toCamX, (float) toCamY, (float) toCamZ).normalize();
                         Vector3f hVec = new Vector3f(vDir).add(light.toLightDir).normalize();
-                        float nDotH = Mth.clamp(hVec.y + wave * 0.065F, 0.0F, 1.0F);
+                        float nDotH = Mth.clamp(hVec.y + wave * 0.045F, 0.0F, 1.0F);
 
-                        float broadPath = (float) Math.pow(nDotH, 7.0D) * 0.42F;
-                        float sharpGlint = (float) Math.pow(nDotH, 20.0D) * 0.95F;
-                        float shimmer = 0.58F + 0.42F * Mth.sin(timeSec * 2.5F + wx * 1.15F + wz * 0.95F);
-                        float effectiveLight = Math.max(light.intensity, light.isSun ? 0.52F : 0.24F);
+                        float broadPath = (float) Math.pow(nDotH, 8.0D) * 0.36F;
+                        float sharpGlint = (float) Math.pow(nDotH, 22.0D) * 0.82F;
+                        float shimmer = 0.72F + 0.28F * Mth.sin(timeSec * 2.1F + wx * 0.95F + wz * 0.85F);
+                        float effectiveLight = Math.max(light.intensity, light.isSun ? 0.50F : 0.22F);
 
-                        specAlpha = (broadPath + sharpGlint) * effectiveLight * distFade * shimmer * (light.isSun ? 1.15F : 0.55F);
+                        specAlpha = (broadPath + sharpGlint) * effectiveLight * distFade * shoreFade * shimmer * (light.isSun ? 1.05F : 0.48F);
                     }
 
-                    float totalAlpha = Mth.clamp(reflAlpha + specAlpha, 0.0F, 0.94F);
+                    float totalAlpha = Mth.clamp(reflAlpha + specAlpha, 0.0F, 0.88F);
                     if (Float.compare(totalAlpha, 0.015F) != 1) {
                         continue;
                     }
@@ -149,9 +154,9 @@ public final class WaterReflectionRenderer {
                     float b = Mth.lerp(specWeight, skyB, light.b);
 
                     builder.vertex(matrix, wx, y, wz).color(r, g, b, totalAlpha).endVertex();
-                    builder.vertex(matrix, wx, y, wz + 2.0F).color(r, g, b, totalAlpha).endVertex();
-                    builder.vertex(matrix, wx + 2.0F, y, wz + 2.0F).color(r, g, b, totalAlpha).endVertex();
-                    builder.vertex(matrix, wx + 2.0F, y, wz).color(r, g, b, totalAlpha).endVertex();
+                    builder.vertex(matrix, wx, y, wz + 1.0F).color(r, g, b, totalAlpha).endVertex();
+                    builder.vertex(matrix, wx + 1.0F, y, wz + 1.0F).color(r, g, b, totalAlpha).endVertex();
+                    builder.vertex(matrix, wx + 1.0F, y, wz).color(r, g, b, totalAlpha).endVertex();
                     hasQuads = true;
                 }
             }
@@ -178,6 +183,20 @@ public final class WaterReflectionRenderer {
             RenderSystem.disableBlend();
             poseStack.popPose();
         }
+    }
+
+    private static float computeShoreFade(ClientLevel level, BlockPos.MutableBlockPos pos, int wx, int wy, int wz) {
+        int waterNeighbors = 0;
+        pos.set(wx + 1, wy, wz);
+        if (level.getFluidState(pos).is(FluidTags.WATER)) waterNeighbors++;
+        pos.set(wx - 1, wy, wz);
+        if (level.getFluidState(pos).is(FluidTags.WATER)) waterNeighbors++;
+        pos.set(wx, wy, wz + 1);
+        if (level.getFluidState(pos).is(FluidTags.WATER)) waterNeighbors++;
+        pos.set(wx, wy, wz - 1);
+        if (level.getFluidState(pos).is(FluidTags.WATER)) waterNeighbors++;
+
+        return 0.25F + 0.1875F * waterNeighbors;
     }
 
     private static int findSurfaceY(ClientLevel level, BlockPos.MutableBlockPos pos, int x, int camY, int z) {

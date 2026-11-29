@@ -192,7 +192,7 @@ public class MixinLevelRenderer {
         double lon = Geo.longitude(mc.player.getX(), ClimateConfig.scale());
 
         PoseStack cleanStack = new PoseStack();
-        cleanStack.mulPoseMatrix(camera.rotation().invert(new Matrix3f()).get(new Matrix4f()));
+        cleanStack.mulPose(camera.rotation().invert(new org.joml.Quaternionf()));
         RealStarField.render(cleanStack, projectionMatrix, lat, lon, starAlpha);
     }
 

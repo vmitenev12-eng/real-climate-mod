@@ -13,7 +13,7 @@ public class MixinClientPacketListener {
 
     @Inject(method = "handleSetTime", at = @At("HEAD"), cancellable = true)
     private void realclimate$ignoreVanillaTime(ClientboundSetTimePacket packet, CallbackInfo ci) {
-        if (SkySettings.enabled() && packet.isDayTimeTicking()) {
+        if (SkySettings.enabled() && packet.getDayTime() >= 0L) {
             ci.cancel();
         }
     }

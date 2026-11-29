@@ -15,7 +15,6 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.client.renderer.ShaderInstance;
 import net.minecraft.util.Mth;
-import org.joml.Matrix3f;
 import org.joml.Matrix4f;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
@@ -128,7 +127,33 @@ public class MixinLevelRenderer {
     }
 
     /**
-     * 4. Ставим луну на реальный угловой отрыв от солнца (чтобы она появлялась днем в четвертях)
+     * 4. Плавно гасим солнце, когда оно уходит за горизонт, чтобы его лучи не светили из-под земли ночью.
+     */
+    @Inject(
+        method = "renderSky",
+        at = @At(
+            value = "FIELD",
+            target = "Lnet/minecraft/client/renderer/LevelRenderer;SUN_LOCATION:Lnet/minecraft/resources/ResourceLocation;"
+        )
+    )
+    private void realclimate$fadeSunBelowHorizon(
+        PoseStack poseStack, Matrix4f projectionMatrix, float partialTick,
+        Camera camera, boolean isFoggy, Runnable skyFogSetup, CallbackInfo ci
+    ) {
+        if (!SkySettings.enabled()) {
+            return;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level == null) {
+            return;
+        }
+        float sunCos = Mth.cos(mc.level.getSunAngle(partialTick));
+        float sunAlpha = Mth.clamp((sunCos + 0.06F) / 0.14F, 0.0F, 1.0F);
+        RenderSystem.setShaderColor(sunAlpha, sunAlpha, sunAlpha, sunAlpha);
+    }
+
+    /**
+     * 5. Ставим луну на реальный угловой отрыв от солнца (чтобы она появлялась днем в четвертях)
      * и приглушаем её яркость на светлом небе.
      */
     @Inject(
@@ -162,7 +187,7 @@ public class MixinLevelRenderer {
     }
 
     /**
-     * 5. Подменяем ванильные случайные звезды на реальную небесную сферу BSC5 (9 096 звезд).
+     * 6. Подменяем ванильные случайные звезды на реальную небесную сферу BSC5 (9 096 звезд).
      */
     @Redirect(
         method = "renderSky",
@@ -192,12 +217,13 @@ public class MixinLevelRenderer {
         double lon = Geo.longitude(mc.player.getX(), ClimateConfig.scale());
 
         PoseStack cleanStack = new PoseStack();
-        cleanStack.mulPose(camera.rotation().invert(new org.joml.Quaternionf()));
+        cleanStack.mulPose(Axis.XP.rotationDegrees(camera.getXRot()));
+        cleanStack.mulPose(Axis.YP.rotationDegrees(camera.getYRot() + 180.0F));
         RealStarField.render(cleanStack, projectionMatrix, lat, lon, starAlpha);
     }
 
     /**
-     * 6. Восстанавливаем матрицу и белый цвет шейдера после завершения рендера неба.
+     * 7. Восстанавливаем матрицу и белый цвет шейдера после завершения рендера неба.
      */
     @Inject(method = "renderSky", at = @At("RETURN"))
     private void realclimate$popSkyMatrix(

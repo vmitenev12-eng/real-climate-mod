@@ -8,7 +8,10 @@
     "MixinBiome",
     "MixinMobSun"
   ],
-  "client": [],
+  "client": [
+    "MixinClientPacketListener",
+    "MixinLevelRenderer"
+  ],
   "injectors": {
     "defaultRequire": 1
   }

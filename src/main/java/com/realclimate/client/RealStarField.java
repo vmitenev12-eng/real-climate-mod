@@ -11,6 +11,7 @@ import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import net.minecraft.client.renderer.FogRenderer;
 import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.ShaderInstance;
 import org.joml.Matrix4f;
@@ -77,10 +78,11 @@ public final class RealStarField {
                         float y = (float) (Math.cos(decRad) * Math.cos(raRad));
                         float z = (float) -Math.sin(decRad);
 
-                        float brightness = (float) Math.max(0.22D, Math.min(1.0D, 1.08D - mag * 0.13D));
-                        float halfSize = (float) Math.max(0.20D, Math.min(0.75D, 0.58D - mag * 0.065D));
+                        // Яркость и размер откалиброваны под радиус сферы 20.0F
+                        float brightness = (float) Math.max(0.30D, Math.min(1.0D, 1.15D - mag * 0.13D));
+                        float halfSize = (float) Math.max(0.055D, Math.min(0.18D, 0.14D - mag * 0.014D));
 
-                        addStarQuad(builder, new Vector3f(x, y, z), halfSize, rgb[0], rgb[1], rgb[2], brightness);
+                        addStarQuad(builder, new Vector3f(x, y, z), halfSize, rgb, rgb, rgb, brightness);
                         count++;
                     } catch (Exception ignored) {
                     }
@@ -130,7 +132,8 @@ public final class RealStarField {
         Vector3f right = new Vector3f(dir).cross(up).normalize().mul(halfSize);
         Vector3f orthoUp = new Vector3f(right).cross(dir).normalize().mul(halfSize);
 
-        Vector3f center = new Vector3f(dir).mul(100.0F);
+        // Радиус 20.0F гарантирует, что звезды НИКОГДА не обрежутся низкой дальностью прорисовки (zFar)
+        Vector3f center = new Vector3f(dir).mul(20.0F);
         Vector3f v1 = new Vector3f(center).sub(right).sub(orthoUp);
         Vector3f v2 = new Vector3f(center).add(right).sub(orthoUp);
         Vector3f v3 = new Vector3f(center).add(right).add(orthoUp);
@@ -157,8 +160,12 @@ public final class RealStarField {
         poseStack.mulPose(Axis.XP.rotationDegrees((float) latDeg));
         poseStack.mulPose(Axis.ZP.rotationDegrees((float) lstDeg));
 
+        // Отключаем туман и запись в буфер глубины, чтобы туман не съедал звезды
+        FogRenderer.setupNoFog();
+        RenderSystem.depthMask(false);
         RenderSystem.disableCull();
         RenderSystem.setShaderColor(1.0F, 1.0F, 1.0F, starAlpha);
+
         ShaderInstance shader = GameRenderer.getPositionColorShader();
         starVbo.bind();
         starVbo.drawWithShader(poseStack.last().pose(), projectionMatrix, shader);
@@ -166,6 +173,7 @@ public final class RealStarField {
 
         RenderSystem.setShaderColor(1.0F, 1.0F, 1.0F, 1.0F);
         RenderSystem.enableCull();
+        RenderSystem.depthMask(true);
         poseStack.popPose();
     }
 }

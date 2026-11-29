@@ -50,7 +50,7 @@ public final class RaytracedShadowRenderer {
 
     @SubscribeEvent
     public static void onRenderLevelStage(RenderLevelStageEvent event) {
-        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_WEATHER) {
+        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_ENTITIES) {
             return;
         }
         if (ModList.get().isLoaded("oculus") || ModList.get().isLoaded("iris")) {
@@ -109,11 +109,16 @@ public final class RaytracedShadowRenderer {
         RenderSystem.enablePolygonOffset();
         RenderSystem.polygonOffset(-1.5F, -4.0F);
         RenderSystem.setShader(GameRenderer::getPositionColorShader);
-                    BufferBuilder builder = ISOLATED_BUILDER;
-if (builder.building()) {
-    builder.discard();
-}
+                            Tesselator tesselator = Tesselator.getInstance();
+        BufferBuilder builder = tesselator.getBuilder();
+        if (builder.building()) {
+            try {
+                builder.end();
+            } catch (Exception ignored) {
+            }
+        }
         builder.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
+
         boolean hasVertices = false;
 
         AABB searchBox = new AABB(camPos, camPos).inflate(MAX_SHADOW_DISTANCE);
@@ -198,10 +203,14 @@ if (builder.building()) {
             }
         }
 
-        if (hasVertices) {
-            BufferUploader.drawWithShader(builder.end());
+                if (hasVertices) {
+            tesselator.end();
         } else {
-            builder.discard();
+            try {
+                builder.end();
+            } catch (Exception ignored) {
+            }
+        }
         }
 
         RenderSystem.disablePolygonOffset();

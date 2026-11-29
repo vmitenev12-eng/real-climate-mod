@@ -73,15 +73,15 @@ public final class RealStarField {
 
                         float[] rgb = bvToRgb((float) bv);
 
-                        float x = (float) (Math.cos(decRad) * Math.cos(raRad));
-                        float y = (float) Math.sin(decRad);
-                        float z = (float) (Math.cos(decRad) * Math.sin(raRad));
+                        // Северный полюс мира (Dec = +90°) направлен на север (-Z), Восток = +X
+                        float x = (float) (Math.cos(decRad) * Math.sin(raRad));
+                        float y = (float) (Math.cos(decRad) * Math.cos(raRad));
+                        float z = (float) -Math.sin(decRad);
 
-                        // Четкая градация: звезды 1-4m хорошо видны на экране, 5-6.5m — тусклый фон
-                        float brightness = (float) Math.max(0.18D, Math.min(1.0D, 1.05D - mag * 0.14D));
-                        float halfSize = (float) Math.max(0.16D, Math.min(0.68D, 0.52D - mag * 0.06D));
+                        float brightness = (float) Math.max(0.22D, Math.min(1.0D, 1.08D - mag * 0.13D));
+                        float halfSize = (float) Math.max(0.20D, Math.min(0.75D, 0.58D - mag * 0.065D));
 
-                        addStarQuad(builder, new Vector3f(x, y, z), halfSize, rgb[0], rgb[1], rgb[2], brightness);
+                        addStarQuad(builder, new Vector3f(x, y, z), halfSize, rgb, rgb, rgb, brightness);
                         count++;
                     } catch (Exception ignored) {
                     }
@@ -137,10 +137,11 @@ public final class RealStarField {
         Vector3f v3 = new Vector3f(center).add(right).add(orthoUp);
         Vector3f v4 = new Vector3f(center).sub(right).add(orthoUp);
 
+        // Обход против часовой стрелки (v1 -> v4 -> v3 -> v2) для видимости изнутри сферы
         builder.vertex(v1.x, v1.y, v1.z).color(r, g, b, alpha).endVertex();
-        builder.vertex(v2.x, v2.y, v2.z).color(r, g, b, alpha).endVertex();
-        builder.vertex(v3.x, v3.y, v3.z).color(r, g, b, alpha).endVertex();
         builder.vertex(v4.x, v4.y, v4.z).color(r, g, b, alpha).endVertex();
+        builder.vertex(v3.x, v3.y, v3.z).color(r, g, b, alpha).endVertex();
+        builder.vertex(v2.x, v2.y, v2.z).color(r, g, b, alpha).endVertex();
     }
 
     public static void render(PoseStack poseStack, Matrix4f projectionMatrix, double latDeg, double lonDeg, float starAlpha) {
@@ -155,9 +156,12 @@ public final class RealStarField {
         double lstDeg = (gmstDeg + lonDeg + 360.0D) % 360.0D;
 
         poseStack.pushPose();
-        poseStack.mulPose(Axis.XP.rotationDegrees((float) (90.0D - latDeg)));
-        poseStack.mulPose(Axis.YP.rotationDegrees((float) -lstDeg));
+        // Поднимаем Северный полюс мира (-Z) над северным горизонтом на угол широты (latDeg)
+        poseStack.mulPose(Axis.XP.rotationDegrees((float) latDeg));
+        // Суточное вращение неба вокруг оси мира по местному звездному времени
+        poseStack.mulPose(Axis.ZP.rotationDegrees((float) lstDeg));
 
+        RenderSystem.disableCull();
         RenderSystem.setShaderColor(1.0F, 1.0F, 1.0F, starAlpha);
         ShaderInstance shader = GameRenderer.getPositionColorShader();
         starVbo.bind();
@@ -165,6 +169,7 @@ public final class RealStarField {
         VertexBuffer.unbind();
 
         RenderSystem.setShaderColor(1.0F, 1.0F, 1.0F, 1.0F);
+        RenderSystem.enableCull();
         poseStack.popPose();
     }
 }

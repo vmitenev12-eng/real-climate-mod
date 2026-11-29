@@ -82,7 +82,7 @@ public final class RealStarField {
                         float brightness = (float) Math.max(0.30D, Math.min(1.0D, 1.15D - mag * 0.13D));
                         float halfSize = (float) Math.max(0.055D, Math.min(0.18D, 0.14D - mag * 0.014D));
 
-                        addStarQuad(builder, new Vector3f(x, y, z), halfSize, rgb, rgb, rgb, brightness);
+                        addStarQuad(builder, new Vector3f(x, y, z), halfSize, rgb[0], rgb[1], rgb[2], brightness);
                         count++;
                     } catch (Exception ignored) {
                     }

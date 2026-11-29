@@ -72,13 +72,13 @@ public final class CelestialLightVector {
         float weatherAttenuation = Mth.clamp(1.0F - rain * 0.72F - thunder * 0.25F, 0.05F, 1.0F);
 
         if (Float.compare(sunDir.y, -0.05F) == 1) {
-            float heightFactor = Mth.clamp((sunDir.y + 0.05F) / 0.35F, 0.0F, 1.0F);
+            float heightFactor = Mth.clamp((sunDir.y + 0.05F) / 0.30F, 0.0F, 1.0F);
             float intensity = Mth.clamp(heightFactor * weatherAttenuation, 0.0F, 1.0F);
 
-            float sunsetMix = 1.0F - Mth.clamp(sunDir.y / 0.28F, 0.0F, 1.0F);
-            float r = Mth.lerp(sunsetMix, 1.00F, 1.00F);
-            float g = Mth.lerp(sunsetMix, 0.96F, 0.64F);
-            float b = Mth.lerp(sunsetMix, 0.88F, 0.34F);
+            float sunsetMix = 1.0F - Mth.clamp(sunDir.y / 0.32F, 0.0F, 1.0F);
+            float r = 1.00F;
+            float g = Mth.lerp(sunsetMix, 0.96F, 0.66F);
+            float b = Mth.lerp(sunsetMix, 0.88F, 0.36F);
 
             float elevDeg = (float) Math.toDegrees(Math.asin(Mth.clamp(sunDir.y, -1.0F, 1.0F)));
             return new LightState(sunDir, intensity, r, g, b, true, elevDeg);
@@ -98,7 +98,7 @@ public final class CelestialLightVector {
 
         if (Float.compare(moonDir.y, 0.03F) == 1) {
             float moonHeight = Mth.clamp(moonDir.y / 0.35F, 0.0F, 1.0F);
-            float intensity = Mth.clamp(moonHeight * illumination * 0.34F * weatherAttenuation, 0.0F, 0.35F);
+            float intensity = Mth.clamp(moonHeight * illumination * 0.38F * weatherAttenuation, 0.0F, 0.38F);
             float elevDeg = (float) Math.toDegrees(Math.asin(Mth.clamp(moonDir.y, -1.0F, 1.0F)));
             return new LightState(moonDir, intensity, 0.62F, 0.74F, 0.96F, false, elevDeg);
         }
@@ -107,8 +107,6 @@ public final class CelestialLightVector {
     }
 
     private static Vector3f computeBodyDirection(float angleRad, float tiltRad) {
-        // Согласовано с матрицами неба LevelRenderer:
-        // Восток = +X (рассвет, angle < 0), Запад = -X (закат, angle > 0), Юг = +Z (при положительном tilt)
         float sinA = Mth.sin(angleRad);
         float cosA = Mth.cos(angleRad);
         float sinT = Mth.sin(tiltRad);
@@ -116,7 +114,7 @@ public final class CelestialLightVector {
 
         float x = -sinA;
         float y = cosA * cosT;
-        float z = cosA * sinT;
+        float z = -cosA * sinT;
 
         return new Vector3f(x, y, z).normalize();
     }

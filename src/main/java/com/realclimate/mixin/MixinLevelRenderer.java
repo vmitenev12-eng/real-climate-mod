@@ -14,6 +14,7 @@ import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.util.Mth;
 import org.joml.Matrix4f;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Slice;
@@ -22,9 +23,24 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(LevelRenderer.class)
 public class MixinLevelRenderer {
 
+    @Unique
+    private static final double SYNODIC_MONTH = 29.530588853D;
+    @Unique
+    private static final long KNOWN_NEW_MOON_MS = 947182440000L;
+
+    @Unique
+    private static float realclimate$getTiltDegrees() {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null) {
+            return 0.0F;
+        }
+        double lat = Geo.latitude(mc.player.getZ(), ClimateConfig.scale());
+        double decl = SolarService.declination(LocalDate.now());
+        return (float) (lat - decl);
+    }
+
     /**
-     * Защита матрицы: сохраняем исходное положение камеры до отрисовки неба,
-     * чтобы мир и горизонт никогда не заваливались набок.
+     * 1. Изолируем матрицу неба на входе, чтобы мир и камера никогда не наклонялись.
      */
     @Inject(method = "renderSky", at = @At("HEAD"))
     private void realclimate$pushSkyMatrix(
@@ -35,7 +51,46 @@ public class MixinLevelRenderer {
     }
 
     /**
-     * Наклоняем плоскость светил строго перед захватом матрицы солнца (SUN_LOCATION).
+     * 2. Поворачиваем оранжевый градиент заката/рассвета по горизонту точно под точку касания солнца.
+     */
+    @Inject(
+        method = "renderSky",
+        slice = @Slice(
+            from = @At(
+                value = "INVOKE",
+                target = "Lnet/minecraft/client/renderer/DimensionSpecialEffects;getSunriseColor(FF)[F"
+            ),
+            to = @At(
+                value = "INVOKE",
+                target = "Lnet/minecraft/client/multiplayer/ClientLevel;getTimeOfDay(F)F",
+                ordinal = 1
+            )
+        ),
+        at = @At(
+            value = "INVOKE",
+            target = "Lcom/mojang/blaze3d/vertex/PoseStack;mulPose(Lorg/joml/Quaternionf;)V",
+            ordinal = 2,
+            shift = At.Shift.AFTER
+        )
+    )
+    private void realclimate$alignSunsetGlow(
+        PoseStack poseStack, Matrix4f projectionMatrix, float partialTick,
+        Camera camera, boolean isFoggy, Runnable skyFogSetup, CallbackInfo ci
+    ) {
+        if (!SkySettings.enabled()) {
+            return;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level == null) {
+            return;
+        }
+        float tilt = realclimate$getTiltDegrees();
+        boolean isSunrise = Mth.sin(mc.level.getSunAngle(partialTick)) < 0.0F;
+        poseStack.mulPose(Axis.ZP.rotationDegrees(isSunrise ? tilt : -tilt));
+    }
+
+    /**
+     * 3. Наклоняем плоскость светил строго ОДИН раз (ordinal = 0 после YP(-90)) до вращения по времени суток.
      */
     @Inject(
         method = "renderSky",
@@ -53,6 +108,7 @@ public class MixinLevelRenderer {
         at = @At(
             value = "INVOKE",
             target = "Lcom/mojang/blaze3d/vertex/PoseStack;mulPose(Lorg/joml/Quaternionf;)V",
+            ordinal = 0,
             shift = At.Shift.AFTER
         )
     )
@@ -63,18 +119,12 @@ public class MixinLevelRenderer {
         if (!SkySettings.enabled()) {
             return;
         }
-        Minecraft mc = Minecraft.getInstance();
-        if (mc.player == null) {
-            return;
-        }
-        double lat = Geo.latitude(mc.player.getZ(), ClimateConfig.scale());
-        double decl = SolarService.declination(LocalDate.now());
-        float tiltDegrees = (float) (lat - decl);
-        poseStack.mulPose(Axis.ZP.rotationDegrees(-tiltDegrees));
+        poseStack.mulPose(Axis.ZP.rotationDegrees(-realclimate$getTiltDegrees()));
     }
 
     /**
-     * Приглушаем пересвет луны на дневном/вечернем небе, чтобы кратеры оставались видны.
+     * 4. Ставим луну на реальный угловой отрыв от солнца (чтобы она появлялась днем в четвертях)
+     * и приглушаем её яркость на светлом небе, чтобы не выжигались кратеры.
      */
     @Inject(
         method = "renderSky",
@@ -83,7 +133,7 @@ public class MixinLevelRenderer {
             target = "Lnet/minecraft/client/renderer/LevelRenderer;MOON_LOCATION:Lnet/minecraft/resources/ResourceLocation;"
         )
     )
-    private void realclimate$toneMoon(
+    private void realclimate$positionAndToneMoon(
         PoseStack poseStack, Matrix4f projectionMatrix, float partialTick,
         Camera camera, boolean isFoggy, Runnable skyFogSetup, CallbackInfo ci
     ) {
@@ -94,6 +144,12 @@ public class MixinLevelRenderer {
         if (mc.level == null) {
             return;
         }
+
+        double daysSinceNew = (System.currentTimeMillis() - KNOWN_NEW_MOON_MS) / 86_400_000.0D;
+        double phase = ((daysSinceNew % SYNODIC_MONTH) + SYNODIC_MONTH) % SYNODIC_MONTH / SYNODIC_MONTH;
+        float elongationDeg = (float) -((phase - 0.5D) * 360.0D);
+        poseStack.mulPose(Axis.XP.rotationDegrees(elongationDeg));
+
         float sunHeight = Mth.cos(mc.level.getTimeOfDay(partialTick) * ((float) Math.PI * 2F));
         float daylight = Mth.clamp(sunHeight * 2.0F + 0.5F, 0.0F, 1.0F);
         float tone = Mth.lerp(daylight, 1.0F, 0.45F);
@@ -101,7 +157,7 @@ public class MixinLevelRenderer {
     }
 
     /**
-     * Восстанавливаем матрицу камеры и белый цвет шейдера после завершения отрисовки неба.
+     * 5. Восстанавливаем матрицу и белый цвет шейдера после завершения рендера неба.
      */
     @Inject(method = "renderSky", at = @At("RETURN"))
     private void realclimate$popSkyMatrix(

@@ -100,7 +100,7 @@ public final class CelestialTextures {
             sunAlpha = new float[n * n];
             for (int y = 0; y < n; y++) {
                 for (int x = 0; x < n; x++) {
-                    sunAlpha[y * n + x] = (sunSrc.getPixelRGBA(x, y) & 255) / 255.0F;
+                    sunAlpha[y * n + x] = ((sunSrc.getPixelRGBA(x, y) >>> 24) & 255) / 255.0F;
                 }
             }
             NativeImage sun = new NativeImage(NativeImage.Format.RGBA, SUN_SIZE, SUN_SIZE, true);

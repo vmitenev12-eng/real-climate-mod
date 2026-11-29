@@ -184,7 +184,7 @@ public class MixinLevelRenderer {
         if (mc.player == null || mc.level == null) {
             return;
         }
-        float starAlpha = mc.level.getStarBrightness(partialTick) * (1.0F - mc.level.getRainLevel(partialTick));
+        float starAlpha = Mth.clamp(mc.level.getStarBrightness(partialTick) * 2.0F, 0.0F, 1.0F);
         if (starAlpha <= 0.01F) {
             return;
         }

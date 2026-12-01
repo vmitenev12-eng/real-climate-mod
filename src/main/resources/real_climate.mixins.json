@@ -10,7 +10,8 @@
   ],
   "client": [
     "MixinClientPacketListener",
-    "MixinLevelRenderer"
+    "MixinLevelRenderer",
+    "MixinSkyCapture"
   ],
   "injectors": {
     "defaultRequire": 1

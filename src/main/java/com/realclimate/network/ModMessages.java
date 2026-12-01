@@ -33,6 +33,11 @@ public final class ModMessages {
                 .decoder(PacketClimateState::decode)
                 .consumerMainThread(PacketClimateState::handle)
                 .add();
+        INSTANCE.messageBuilder(PacketSkyWeather.class, id++, NetworkDirection.PLAY_TO_CLIENT)
+                .encoder(PacketSkyWeather::encode)
+                .decoder(PacketSkyWeather::decode)
+                .consumerMainThread(PacketSkyWeather::handle)
+                .add();
     }
 
     public static SimpleChannel get() { return INSTANCE; }

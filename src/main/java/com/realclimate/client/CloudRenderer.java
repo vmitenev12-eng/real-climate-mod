@@ -15,10 +15,13 @@ import net.minecraft.client.CloudStatus;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.ShaderInstance;
+import net.minecraft.commands.Commands;
+import net.minecraft.network.chat.Component;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.material.FogType;
 import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.client.event.RegisterClientCommandsEvent;
 import net.minecraftforge.client.event.RenderLevelStageEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
@@ -33,12 +36,11 @@ import org.joml.Vector3f;
  * Слой лежит на абсолютных высотах мира (основание порядка y=170..210, толщина 45..120 блоков), поэтому до него можно
  * долететь или дойти по горам, и пройти сквозь него.
  *
- * Ближняя часть (от камеры до rMax блоков) рисуется набором сферических «оболочек» вокруг камеры от дальней к ближней
- * на стадии AFTER_PARTICLES с включённым тестом глубины: каждая оболочка - один отсчёт объёма на луче, а железо само
- * отбрасывает отсчёты, закрытые рельефом (без чтения буфера глубины, подходит для GL4ES). Дальнее поле (за rMax) и
- * закатные градиенты, перистые и гало рисует прежний купол на стадии AFTER_SKY, поверх солнца, луны и звёзд.
- * Облака прозрачны там, где плотность мала, поэтому светила видны в просветах и ослабляются сквозь тонкие облака.
- * Выключается /realclimate sky off, качество /realclimate sky low|high. Ванильные облака на время работы отключаются.
+ * Ближняя часть (от камеры до rMax блоков) рисуется набором сферических «оболочек» вокруг камеры от дальней
+ * к ближней на стадии AFTER_PARTICLES с включённым тестом глубины: каждая оболочка - один отсчёт объёма на луче,
+ * а железо само отбрасывает отсчёты, закрытые рельефом. Дальнее поле (за rMax) и закатные градиенты,
+ * перистые и гало рисует купол на стадии AFTER_SKY. Сбой оболочек пробуется повторить, причина
+ * видна в /realclimate skydebug, сброс - /realclimate skyreset.
  */
 @Mod.EventBusSubscriber(modid = RealClimate.MODID, value = Dist.CLIENT)
 public final class CloudRenderer {
@@ -50,11 +52,11 @@ public final class CloudRenderer {
     private static final float RADIUS = 64.0F;
     private static final float EL_MIN = -12.0F;
     private static final float EL_MAX = 90.0F;
-    /** Скорость дрейфа облаков для глаза: блоков в секунду на 1 м/с реального ветра (минимум в WIND_MIN). */
     private static final double WIND_VISUAL = 0.8D;
     private static final double WIND_MIN = 0.8D;
     private static final int SEG_S = 48;
     private static final int MAX_QUADS = 30000;
+    private static final int MAX_RETRIES = 6;
 
     private static final float[] DOME = buildDome();
     private static final float[] TV = new float[DOME.length];
@@ -71,6 +73,12 @@ public final class CloudRenderer {
 
     private static boolean failed;
     private static boolean shellsFailed;
+    private static int shellFailCount;
+    private static long shellRetryAtMs;
+    private static String lastError = "нет";
+    private static int lastQuads;
+    private static int domeFrames;
+    private static int shellFrames;
     private static CloudStatus savedClouds;
     private static boolean overrodeClouds;
     private static double windX;
@@ -84,7 +92,6 @@ public final class CloudRenderer {
     private static float sWindMs = 3.0F;
     private static float sWindFrom = 270.0F;
 
-    // --- состояние кадра, посчитанное на AFTER_SKY и используемое на AFTER_PARTICLES
     private static boolean frameReady;
     private static boolean fHigh;
     private static double fCover;
@@ -97,11 +104,11 @@ public final class CloudRenderer {
     private static double fHalo;
     private static double fMoonW;
     private static double fTime;
+    private static double fCamY;
     private static final Vector3f F_SUN = new Vector3f(0.0F, 1.0F, 0.0F);
     private static final Vector3f F_MOON = new Vector3f(0.0F, -1.0F, 0.0F);
     private static double fRMax = 600.0D;
 
-    // --- оболочки
     private static float[] shellR = new float[0];
     private static double shellBuiltRMax = -1.0D;
     private static boolean shellBuiltHigh;
@@ -140,6 +147,37 @@ public final class CloudRenderer {
     }
 
     @SubscribeEvent
+    public static void onClientCommands(RegisterClientCommandsEvent e) {
+        e.getDispatcher().register(Commands.literal("realclimate")
+                .then(Commands.literal("skydebug").executes(ctx -> {
+                    say(debugText());
+                    return 1;
+                }))
+                .then(Commands.literal("skyreset").executes(ctx -> {
+                    failed = false;
+                    shellsFailed = false;
+                    shellFailCount = 0;
+                    lastError = "нет";
+                    say("Небо: сбои сброшены");
+                    return 1;
+                })));
+    }
+
+    private static void say(String s) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player != null) {
+            mc.player.displayClientMessage(Component.literal(s), false);
+        }
+    }
+
+    private static String debugText() {
+        return String.format(java.util.Locale.ROOT,
+                "Небо: failed=%b shellsFailed=%b (попыток %d) ошибка=%s | купол-кадров=%d оболочек-кадров=%d квадов=%d оболочек=%d rMax=%.0f | покрытие=%.2f слой y=%.0f..%.0f камера y=%.0f гроза=%.2f перистые=%.2f данные погоды=%b",
+                failed, shellsFailed, shellFailCount, lastError, domeFrames, shellFrames, lastQuads, shellR.length,
+                fRMax, fCover, fBase, fBase + fThick, fCamY, fStorm, fCirrus, SkyWeatherState.valid());
+    }
+
+    @SubscribeEvent
     public static void onClientTick(TickEvent.ClientTickEvent e) {
         if (e.phase != TickEvent.Phase.END) {
             return;
@@ -171,7 +209,6 @@ public final class CloudRenderer {
         }
     }
 
-    /** Общие униформы обоих проходов. mode: 0 - купол, 1 - оболочки. */
     private static void applyCommon(Matrix4f pose, Vec3 cam, double mode, double rMaxForDome) {
         Matrix4f inv = new Matrix4f(pose).invert();
         Uniform uInv = shader.getUniform("InvViewMat");
@@ -234,7 +271,6 @@ public final class CloudRenderer {
             double dt = lastNs == 0L ? 0.016D : Math.min(0.25D, (nowNs - lastNs) / 1.0e9D);
             lastNs = nowNs;
 
-            // --- погода: целевые значения и плавное приближение (без рывков при новом пакете)
             float rain = lv.getRainLevel(pt);
             float thunder = lv.getThunderLevel(pt);
             float tCover;
@@ -276,13 +312,11 @@ public final class CloudRenderer {
             float dAng = ((tWindFrom - sWindFrom + 540.0F) % 360.0F) - 180.0F;
             sWindFrom = (sWindFrom + dAng * k + 360.0F) % 360.0F;
 
-            // --- ветер: куда дует (метеорологическое направление «откуда» + 180), смещение накапливается по времени
             double to = Math.toRadians(sWindFrom + 180.0D);
             double speed = Math.max(WIND_MIN, sWindMs * WIND_VISUAL);
             windX = (windX + Math.sin(to) * speed * dt) % 100000.0D;
             windZ = (windZ - Math.cos(to) * speed * dt) % 100000.0D;
 
-            // --- тип облачности. Дождь поднимает облачность, но не до сплошной: просветы остаются, пока реальная облачность не 100%
             double eff = Math.max(sCover, 0.85D * sSoon);
             if (rain > 0.01F) {
                 eff = Math.max(eff, 0.55D + 0.35D * rain);
@@ -298,7 +332,6 @@ public final class CloudRenderer {
             fHalo = (sTemp < -10.0F && sHum > 0.7F && eff < 0.75D)
                     ? Math.min(1.0D, (-10.0D - sTemp) / 15.0D) * 0.8D : 0.0D;
 
-            // --- направления на солнце и луну (из матриц, которыми небо рисует сами диски)
             if (SkyCapture.ready()) {
                 F_SUN.set(SkyCapture.sunDir());
                 F_MOON.set(SkyCapture.moonDir());
@@ -313,7 +346,6 @@ public final class CloudRenderer {
             fTime = (nowNs / 1.0e9D) % 3600.0D;
             fHigh = SkySettings.quality() == SkySettings.HIGH;
 
-            // --- граница ближней и дальней частей: чуть меньше дальней плоскости отсечения, чтобы оболочки не резались
             double rMax = 360.0D;
             try {
                 rMax = clamp(mc.gameRenderer.getDepthFar() * 0.82D, 160.0D, 640.0D);
@@ -324,10 +356,16 @@ public final class CloudRenderer {
             ensureShells(rMax, fHigh);
             frameReady = true;
 
-            Matrix4f pose = e.getPoseStack().last().pose();
-            applyCommon(pose, e.getCamera().getPosition(), 0.0D, shellsFailed ? 0.0D : rMax);
+            // после сбоя оболочек пробуем снова через время
+            if (shellsFailed && shellFailCount < MAX_RETRIES && System.currentTimeMillis() >= shellRetryAtMs) {
+                shellsFailed = false;
+            }
 
-            // --- купол в координатах вида: вершины преобразованы матрицей вида на процессоре (как у ванильных дисков)
+            Vec3 cp = e.getCamera().getPosition();
+            fCamY = cp.y;
+            Matrix4f pose = e.getPoseStack().last().pose();
+            applyCommon(pose, cp, 0.0D, shellsFailed ? 0.0D : rMax);
+
             for (int i = 0; i < DOME.length; i += 3) {
                 Vector3f v = new Vector3f(DOME[i] * RADIUS, DOME[i + 1] * RADIUS, DOME[i + 2] * RADIUS);
                 pose.transformPosition(v);
@@ -356,9 +394,11 @@ public final class CloudRenderer {
             }
             BufferUploader.drawWithShader(bb.end());
             restoreState();
+            domeFrames++;
         } catch (Throwable t) {
             failed = true;
             frameReady = false;
+            lastError = "купол: " + t;
             LOGGER.error("Небо: облака отключены из-за ошибки рендера", t);
             restoreState();
         }
@@ -405,7 +445,6 @@ public final class CloudRenderer {
             BufferBuilder bb = Tesselator.getInstance().getBuilder();
             bb.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION);
             int quads = 0;
-            // от дальней оболочки к ближней: так складывается обычное «над» с предумноженной прозрачностью
             for (int i = shellR.length - 1; i >= 0 && quads < MAX_QUADS; i--) {
                 double r = shellR[i];
                 double lo = (h0 - cp.y) / r;
@@ -436,6 +475,7 @@ public final class CloudRenderer {
                     }
                 }
             }
+            lastQuads = quads;
             BufferBuilder.RenderedBuffer rb = bb.end();
             if (quads == 0) {
                 rb.release();
@@ -447,9 +487,13 @@ public final class CloudRenderer {
             RenderSystem.disableCull();
             BufferUploader.drawWithShader(rb);
             restoreState();
+            shellFrames++;
         } catch (Throwable t) {
             shellsFailed = true;
-            LOGGER.error("Небо: объёмные облака в мире отключены из-за ошибки, остаётся дальнее поле", t);
+            shellFailCount++;
+            shellRetryAtMs = System.currentTimeMillis() + 3000L;
+            lastError = "оболочки: " + t;
+            LOGGER.error("Небо: объёмные облака в мире дали сбой (попытка " + shellFailCount + ")", t);
             restoreState();
         }
     }

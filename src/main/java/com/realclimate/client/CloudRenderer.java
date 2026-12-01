@@ -10,11 +10,18 @@ import com.mojang.blaze3d.vertex.VertexFormat;
 import com.realclimate.RealClimate;
 import com.realclimate.climate.MoonService;
 import com.realclimate.climate.SkyWeatherState;
+import net.minecraft.client.Camera;
 import net.minecraft.client.CloudStatus;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.ShaderInstance;
+import net.minecraft.commands.Commands;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.material.FogType;
+import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.client.event.RegisterClientCommandsEvent;
 import net.minecraftforge.client.event.RenderLevelStageEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
@@ -25,12 +32,15 @@ import org.joml.Matrix4f;
 import org.joml.Vector3f;
 
 /**
- * Процедурные объёмные облака и атмосфера одним проходом по небу после солнца и луны (поэтому облака честно их перекрывают).
- * Шейдер rc_clouds рэймарчит слой облаков по шуму (fbm, «пухлость», рваные края, высотной профиль) с освещением от солнца
- * или луны, серебряной каймой по краям (прямое рассеяние) и перистыми облаками наверху. Параметры берутся
- * из живой погоды Open-Meteo (облачность, влажность, ветер, прогноз на ближайшие часы) и ванильных дождя и грозы.
- * Закатный градиент, горизонтальная дымка и редкое гало тоже считаются в шейдере.
- * Выключается /realclimate sky off, качество /realclimate sky low|high. Ванильные облака на время работы отключаются.
+ * Облака как объект мира, а не картинка на небе.
+ * Слой лежит на абсолютных высотах мира (основание порядка y=170..210, толщина 45..120 блоков), поэтому до него можно
+ * долететь или дойти по горам, и пройти сквозь него.
+ *
+ * Ближняя часть (от камеры до rMax блоков) рисуется набором сферических «оболочек» вокруг камеры от дальней
+ * к ближней на стадии AFTER_PARTICLES с включённым тестом глубины: каждая оболочка - один отсчёт объёма на луче,
+ * а железо само отбрасывает отсчёты, закрытые рельефом. Дальнее поле (за rMax) и закатные градиенты,
+ * перистые и гало рисует купол на стадии AFTER_SKY. Сбой оболочек пробуется повторить, причина
+ * видна в /realclimate skydebug, сброс - /realclimate skyreset.
  */
 @Mod.EventBusSubscriber(modid = RealClimate.MODID, value = Dist.CLIENT)
 public final class CloudRenderer {
@@ -42,13 +52,33 @@ public final class CloudRenderer {
     private static final float RADIUS = 64.0F;
     private static final float EL_MIN = -12.0F;
     private static final float EL_MAX = 90.0F;
-    /** Ускорение ветра для глаза: реальный ветер у облаков на этой дальности почти незаметен. */
-    private static final double WIND_VISUAL = 25.0D;
+    private static final double WIND_VISUAL = 0.8D;
+    private static final double WIND_MIN = 0.8D;
+    private static final int SEG_S = 48;
+    private static final int MAX_QUADS = 30000;
+    private static final int MAX_RETRIES = 6;
 
     private static final float[] DOME = buildDome();
     private static final float[] TV = new float[DOME.length];
+    private static final double[] AZ_S = new double[SEG_S + 1];
+    private static final double[] AZ_C = new double[SEG_S + 1];
+
+    static {
+        for (int i = 0; i <= SEG_S; i++) {
+            double a = 2.0D * Math.PI * i / SEG_S;
+            AZ_S[i] = Math.sin(a);
+            AZ_C[i] = Math.cos(a);
+        }
+    }
 
     private static boolean failed;
+    private static boolean shellsFailed;
+    private static int shellFailCount;
+    private static long shellRetryAtMs;
+    private static String lastError = "нет";
+    private static int lastQuads;
+    private static int domeFrames;
+    private static int shellFrames;
     private static CloudStatus savedClouds;
     private static boolean overrodeClouds;
     private static double windX;
@@ -61,6 +91,29 @@ public final class CloudRenderer {
     private static float sTemp = 10.0F;
     private static float sWindMs = 3.0F;
     private static float sWindFrom = 270.0F;
+
+    private static boolean frameReady;
+    private static boolean fHigh;
+    private static double fCover;
+    private static double fDensity;
+    private static double fBase;
+    private static double fThick;
+    private static double fExt;
+    private static double fStorm;
+    private static double fCirrus;
+    private static double fHalo;
+    private static double fMoonW;
+    private static double fTime;
+    private static double fCamY;
+    private static final Vector3f F_SUN = new Vector3f(0.0F, 1.0F, 0.0F);
+    private static final Vector3f F_MOON = new Vector3f(0.0F, -1.0F, 0.0F);
+    private static double fRMax = 600.0D;
+
+    private static float[] shellR = new float[0];
+    private static double shellBuiltRMax = -1.0D;
+    private static boolean shellBuiltHigh;
+    private static float shellK = 0.06F;
+    private static float shellM = 3.0F;
 
     private CloudRenderer() {
     }
@@ -91,6 +144,37 @@ public final class CloudRenderer {
 
     private static double lerp(double a, double b, double t) {
         return a + (b - a) * t;
+    }
+
+    @SubscribeEvent
+    public static void onClientCommands(RegisterClientCommandsEvent e) {
+        e.getDispatcher().register(Commands.literal("realclimate")
+                .then(Commands.literal("skydebug").executes(ctx -> {
+                    say(debugText());
+                    return 1;
+                }))
+                .then(Commands.literal("skyreset").executes(ctx -> {
+                    failed = false;
+                    shellsFailed = false;
+                    shellFailCount = 0;
+                    lastError = "нет";
+                    say("Небо: сбои сброшены");
+                    return 1;
+                })));
+    }
+
+    private static void say(String s) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player != null) {
+            mc.player.displayClientMessage(Component.literal(s), false);
+        }
+    }
+
+    private static String debugText() {
+        return String.format(java.util.Locale.ROOT,
+                "Небо: failed=%b shellsFailed=%b (попыток %d) ошибка=%s | купол-кадров=%d оболочек-кадров=%d квадов=%d оболочек=%d rMax=%.0f | покрытие=%.2f слой y=%.0f..%.0f камера y=%.0f гроза=%.2f перистые=%.2f данные погоды=%b",
+                failed, shellsFailed, shellFailCount, lastError, domeFrames, shellFrames, lastQuads, shellR.length,
+                fRMax, fCover, fBase, fBase + fThick, fCamY, fStorm, fCirrus, SkyWeatherState.valid());
     }
 
     @SubscribeEvent
@@ -125,14 +209,60 @@ public final class CloudRenderer {
         }
     }
 
+    private static void applyCommon(Matrix4f pose, Vec3 cam, double mode, double rMaxForDome) {
+        Matrix4f inv = new Matrix4f(pose).invert();
+        Uniform uInv = shader.getUniform("InvViewMat");
+        if (uInv != null) {
+            uInv.set(inv);
+        }
+        set4("uSun", F_SUN.x, F_SUN.y, F_SUN.z, 1.0D);
+        set4("uMoon", F_MOON.x, F_MOON.y, F_MOON.z, fMoonW);
+        set4("uCloud", fCover, fDensity, shellK, shellM);
+        set4("uCloud2", fStorm, fCirrus, fHalo, fTime);
+        set4("uWind", windX, windZ, 0.0D, 0.0D);
+        set4("uQual", fHigh ? 14.0D : 8.0D, fHigh ? 4.0D : 3.0D, fHigh ? 1.0D : 0.0D, fHigh ? 2.0D : 1.0D);
+        set4("uCam", cam.x, cam.y, cam.z, mode);
+        set4("uLayer", fBase, fThick, rMaxForDome, fExt);
+    }
+
+    private static void ensureShells(double rMax, boolean high) {
+        if (Math.abs(rMax - shellBuiltRMax) < 1.0D && high == shellBuiltHigh && shellR.length > 0) {
+            return;
+        }
+        double k = high ? 0.06D : 0.11D;
+        double m = high ? 3.0D : 5.0D;
+        double r = high ? 7.0D : 9.0D;
+        float[] tmp = new float[128];
+        int n = 0;
+        while (r < rMax && n < tmp.length) {
+            tmp[n++] = (float) r;
+            r = r + r * k + m;
+        }
+        shellR = java.util.Arrays.copyOf(tmp, n);
+        shellK = (float) k;
+        shellM = (float) m;
+        shellBuiltRMax = rMax;
+        shellBuiltHigh = high;
+    }
+
     @SubscribeEvent
     public static void onRender(RenderLevelStageEvent e) {
-        if (e.getStage() != RenderLevelStageEvent.Stage.AFTER_SKY || failed || shader == null || !SkySettings.enabled()) {
+        RenderLevelStageEvent.Stage st = e.getStage();
+        if (st == RenderLevelStageEvent.Stage.AFTER_SKY) {
+            renderDome(e);
+        } else if (st == RenderLevelStageEvent.Stage.AFTER_PARTICLES) {
+            renderShells(e);
+        }
+    }
+
+    private static void renderDome(RenderLevelStageEvent e) {
+        frameReady = false;
+        if (failed || shader == null || !SkySettings.enabled()) {
             return;
         }
         Minecraft mc = Minecraft.getInstance();
         ClientLevel lv = mc.level;
-        if (lv == null || mc.player == null) {
+        if (lv == null || mc.player == null || lv.dimension() != Level.OVERWORLD) {
             return;
         }
         try {
@@ -141,7 +271,6 @@ public final class CloudRenderer {
             double dt = lastNs == 0L ? 0.016D : Math.min(0.25D, (nowNs - lastNs) / 1.0e9D);
             lastNs = nowNs;
 
-            // --- погода: целевые значения и плавное приближение (без рывков при новом пакете)
             float rain = lv.getRainLevel(pt);
             float thunder = lv.getThunderLevel(pt);
             float tCover;
@@ -183,58 +312,60 @@ public final class CloudRenderer {
             float dAng = ((tWindFrom - sWindFrom + 540.0F) % 360.0F) - 180.0F;
             sWindFrom = (sWindFrom + dAng * k + 360.0F) % 360.0F;
 
-            // --- ветер: куда дует (метеорологическое направление «откуда» + 180), смещение накапливается по времени
             double to = Math.toRadians(sWindFrom + 180.0D);
-            double speedKm = Math.max(1.0D, sWindMs) * 0.001D * WIND_VISUAL;
-            windX += Math.sin(to) * speedKm * dt;
-            windZ += -Math.cos(to) * speedKm * dt;
+            double speed = Math.max(WIND_MIN, sWindMs * WIND_VISUAL);
+            windX = (windX + Math.sin(to) * speed * dt) % 100000.0D;
+            windZ = (windZ - Math.cos(to) * speed * dt) % 100000.0D;
 
-            // --- тип облачности
             double eff = Math.max(sCover, 0.85D * sSoon);
             if (rain > 0.01F) {
-                eff = Math.max(eff, 0.75D + 0.25D * rain);
+                eff = Math.max(eff, 0.55D + 0.35D * rain);
             }
             double thick = smoothstep(0.55D, 0.92D, eff);
-            double baseKm = lerp(1.7D, 0.75D, thick);
-            double thickKm = lerp(1.25D, 2.1D, thick);
-            double density = lerp(0.95D, 1.45D, thick);
-            double storm = clamp(Math.max(rain * 0.8D, thunder) + thick * 0.22D, 0.0D, 1.0D);
-            double cirrus = clamp(1.0D - eff * 1.35D, 0.0D, 1.0D) * 0.85D * (0.4D + 0.6D * sHum);
-            double coverage = clamp(Math.pow(eff, 0.85D) + 0.30D * thick, 0.0D, 1.0D);
-            double halo = (sTemp < -10.0F && sHum > 0.7F && eff < 0.75D)
+            fBase = lerp(212.0D, 168.0D, thick);
+            fThick = lerp(46.0D, 118.0D, thick);
+            fDensity = lerp(0.95D, 1.45D, thick);
+            fExt = lerp(0.060D, 0.085D, thick);
+            fStorm = clamp(Math.max(rain * 0.8D, thunder) + thick * 0.22D, 0.0D, 1.0D);
+            fCirrus = clamp(1.0D - eff * 1.35D, 0.0D, 1.0D) * 0.85D * (0.4D + 0.6D * sHum);
+            fCover = clamp(Math.pow(eff, 0.9D) + 0.12D * thick, 0.0D, 1.0D);
+            fHalo = (sTemp < -10.0F && sHum > 0.7F && eff < 0.75D)
                     ? Math.min(1.0D, (-10.0D - sTemp) / 15.0D) * 0.8D : 0.0D;
 
-            // --- направления на солнце и луну (из матриц, которыми небо рисует сами диски)
-            Vector3f sun;
-            Vector3f moon;
             if (SkyCapture.ready()) {
-                sun = SkyCapture.sunDir();
-                moon = SkyCapture.moonDir();
+                F_SUN.set(SkyCapture.sunDir());
+                F_MOON.set(SkyCapture.moonDir());
             } else {
                 float a = lv.getSunAngle(pt);
-                sun = new Vector3f(-(float) Math.sin(a), (float) Math.cos(a), 0.0F);
-                moon = new Vector3f(sun).negate();
+                F_SUN.set(-(float) Math.sin(a), (float) Math.cos(a), 0.0F);
+                F_MOON.set(F_SUN).negate();
             }
             double ph = MoonService.phase(System.currentTimeMillis());
             double moonLit = (1.0D - Math.cos(2.0D * Math.PI * ph)) * 0.5D;
+            fMoonW = 0.10D + 0.55D * moonLit;
+            fTime = (nowNs / 1.0e9D) % 3600.0D;
+            fHigh = SkySettings.quality() == SkySettings.HIGH;
 
-            boolean high = SkySettings.quality() == SkySettings.HIGH;
-
-            // --- униформы
-            Matrix4f pose = e.getPoseStack().last().pose();
-            Matrix4f inv = new Matrix4f(pose).invert();
-            Uniform uInv = shader.getUniform("InvViewMat");
-            if (uInv != null) {
-                uInv.set(inv);
+            double rMax = 360.0D;
+            try {
+                rMax = clamp(mc.gameRenderer.getDepthFar() * 0.82D, 160.0D, 640.0D);
+            } catch (Throwable ignored) {
+                // остаётся значение по умолчанию
             }
-            set4("uSun", sun.x, sun.y, sun.z, 1.0D);
-            set4("uMoon", moon.x, moon.y, moon.z, 0.10D + 0.55D * moonLit);
-            set4("uCloud", coverage, density, baseKm, thickKm);
-            set4("uCloud2", storm, cirrus, halo, (nowNs / 1.0e9D) % 3600.0D);
-            set4("uWind", windX, windZ, 0.0D, 0.0D);
-            set4("uQual", high ? 18.0D : 9.0D, high ? 4.0D : 2.0D, high ? 1.0D : 0.0D, high ? 2.0D : 1.0D);
+            fRMax = rMax;
+            ensureShells(rMax, fHigh);
+            frameReady = true;
 
-            // --- купол в координатах вида: вершины преобразованы матрицей вида на процессоре (как у ванильных дисков)
+            // после сбоя оболочек пробуем снова через время
+            if (shellsFailed && shellFailCount < MAX_RETRIES && System.currentTimeMillis() >= shellRetryAtMs) {
+                shellsFailed = false;
+            }
+
+            Vec3 cp = e.getCamera().getPosition();
+            fCamY = cp.y;
+            Matrix4f pose = e.getPoseStack().last().pose();
+            applyCommon(pose, cp, 0.0D, shellsFailed ? 0.0D : rMax);
+
             for (int i = 0; i < DOME.length; i += 3) {
                 Vector3f v = new Vector3f(DOME[i] * RADIUS, DOME[i + 1] * RADIUS, DOME[i + 2] * RADIUS);
                 pose.transformPosition(v);
@@ -262,22 +393,108 @@ public final class CloudRenderer {
                 }
             }
             BufferUploader.drawWithShader(bb.end());
+            restoreState();
+            domeFrames++;
+        } catch (Throwable t) {
+            failed = true;
+            frameReady = false;
+            lastError = "купол: " + t;
+            LOGGER.error("Небо: облака отключены из-за ошибки рендера", t);
+            restoreState();
+        }
+    }
+
+    private static void restoreState() {
+        try {
             RenderSystem.enableCull();
             RenderSystem.depthMask(true);
             RenderSystem.enableDepthTest();
             RenderSystem.disableBlend();
             RenderSystem.defaultBlendFunc();
-        } catch (Throwable t) {
-            failed = true;
-            LOGGER.error("Небо: облака отключены из-за ошибки рендера", t);
-            try {
-                RenderSystem.enableCull();
-                RenderSystem.depthMask(true);
-                RenderSystem.enableDepthTest();
-                RenderSystem.disableBlend();
-            } catch (Throwable ignored) {
-                // состояние восстановится на следующем кадре
+        } catch (Throwable ignored) {
+            // состояние восстановится на следующем кадре
+        }
+    }
+
+    private static void vtx(BufferBuilder bb, Matrix4f pose, Vector3f tmp, double r, double ce, double se, int s) {
+        tmp.set((float) (ce * AZ_S[s] * r), (float) (se * r), (float) (-ce * AZ_C[s] * r));
+        pose.transformPosition(tmp);
+        bb.vertex(tmp.x, tmp.y, tmp.z).endVertex();
+    }
+
+    private static void renderShells(RenderLevelStageEvent e) {
+        if (!frameReady) {
+            return;
+        }
+        frameReady = false;
+        if (failed || shellsFailed || shader == null || fCover < 0.02D || shellR.length == 0) {
+            return;
+        }
+        Camera camera = e.getCamera();
+        if (camera.getFluidInCamera() != FogType.NONE) {
+            return;
+        }
+        try {
+            Vec3 cp = camera.getPosition();
+            Matrix4f pose = e.getPoseStack().last().pose();
+            applyCommon(pose, cp, 1.0D, fRMax);
+
+            double h0 = fBase;
+            double h1 = fBase + fThick;
+            Vector3f tmp = new Vector3f();
+            BufferBuilder bb = Tesselator.getInstance().getBuilder();
+            bb.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION);
+            int quads = 0;
+            for (int i = shellR.length - 1; i >= 0 && quads < MAX_QUADS; i--) {
+                double r = shellR[i];
+                double lo = (h0 - cp.y) / r;
+                double hi = (h1 - cp.y) / r;
+                if (lo >= 0.9999D || hi <= -0.9999D) {
+                    continue;
+                }
+                double e0 = Math.asin(Math.max(-1.0D, lo));
+                double e1 = Math.asin(Math.min(1.0D, hi));
+                double span = e1 - e0;
+                if (span <= 1.0e-6D) {
+                    continue;
+                }
+                int rows = Math.max(1, (int) Math.ceil(Math.toDegrees(span) / 9.0D));
+                for (int rr = 0; rr < rows; rr++) {
+                    double ea = e0 + span * rr / rows;
+                    double eb = e0 + span * (rr + 1) / rows;
+                    double cea = Math.cos(ea);
+                    double sea = Math.sin(ea);
+                    double ceb = Math.cos(eb);
+                    double seb = Math.sin(eb);
+                    for (int s = 0; s < SEG_S; s++) {
+                        vtx(bb, pose, tmp, r, cea, sea, s);
+                        vtx(bb, pose, tmp, r, cea, sea, s + 1);
+                        vtx(bb, pose, tmp, r, ceb, seb, s + 1);
+                        vtx(bb, pose, tmp, r, ceb, seb, s);
+                        quads++;
+                    }
+                }
             }
+            lastQuads = quads;
+            BufferBuilder.RenderedBuffer rb = bb.end();
+            if (quads == 0) {
+                rb.release();
+                return;
+            }
+            RenderSystem.setShader(() -> shader);
+            RenderSystem.enableDepthTest();
+            RenderSystem.depthMask(false);
+            RenderSystem.disableCull();
+            BufferUploader.drawWithShader(rb);
+            restoreState();
+            shellFrames++;
+        } catch (Throwable t) {
+            shellsFailed = true;
+            shellFailCount++;
+            shellRetryAtMs = System.currentTimeMillis() + 3000L;
+            lastError = "оболочки: " + t;
+            LOGGER.error("Небо: объёмные облака в мире дали сбой (попытка " + shellFailCount + ")", t);
+            restoreState();
         }
     }
 }

@@ -62,17 +62,17 @@ float fbm(vec3 p, int oct) {
 // Плотность облаков в мировой точке p (блоки), h - относительная высота в слое 0..1.
 float cloudDensity(vec3 p, float h, int oct, float detailOn) {
     vec3 q = p;
-    q.xz -= uWind.xy * (0.75 + 0.5 * h);        // ветер сильнее с высотой, облака плывут по ветру
-    q.y += uCloud2.w * 0.5;                      // медленное «клубление»
-    vec3 s = q * vec3(0.0038, 0.0160, 0.0038);   // ~260 блоков по горизонтали, ~60 по вертикали
+    q.xz -= uWind.xy * (0.75 + 0.5 * h);
+    q.y += uCloud2.w * 0.5;
+    vec3 s = q * vec3(0.0038, 0.0160, 0.0038);
     float base = fbm(s, oct);
-    float th = mix(0.76, 0.22, uCloud.x);        // покрытие 0..1 соответствует доле неба под облаками
+    float th = mix(0.76, 0.22, uCloud.x);
     float d = clamp((base - th) * 4.2, 0.0, 1.0);
-    float grad = smoothstep(0.0, 0.16, h) * (1.0 - smoothstep(0.45, 1.0, h));   // плоское основание, округлая вершина
+    float grad = smoothstep(0.0, 0.16, h) * (1.0 - smoothstep(0.45, 1.0, h));
     d *= grad;
     if (detailOn > 0.5 && d > 0.0) {
         float det = vnoise(s * 4.1 + vec3(3.7, 1.3, 8.1));
-        d = clamp(d - (1.0 - det) * 0.38 * (1.0 - d), 0.0, 1.0);   // рваные края
+        d = clamp(d - (1.0 - det) * 0.38 * (1.0 - d), 0.0, 1.0);
     }
     return d * uCloud.y;
 }
@@ -82,7 +82,7 @@ float hg(float cosT, float g) {
     return (1.0 - g2) / pow(1.0 + g2 - 2.0 * g * cosT, 1.5) / (4.0 * PI);
 }
 
-// Свет: солнце (цвет зависит от высоты) или луна, рассеянный свет неба.
+// Свет: солнце или луна, рассеянный свет неба. Облака никогда не бывают чёрными: днём серо-белые, на рассвете и закате подсвечены.
 void initLight() {
     vec3 sunDir = normalize(uSun.xyz);
     vec3 moonDir = normalize(uMoon.xyz);
@@ -94,14 +94,14 @@ void initLight() {
     bool useSun = sunI >= moonI;
     gLightDir = useSun ? sunDir : moonDir;
     gLightCol = useSun ? sunCol : vec3(0.75, 0.85, 1.0);
-    gLightI = max(sunI, moonI) * (1.0 - 0.72 * gStorm);
-    float dayAmt = smoothstep(-0.20, 0.20, sunUp);
-    float twilight = 1.0 - smoothstep(0.0, 0.40, abs(sunUp + 0.02));
-    vec3 ambDay = vec3(0.50, 0.62, 0.85);
-    vec3 ambTwi = vec3(0.60, 0.30, 0.34);
-    vec3 ambNight = vec3(0.012, 0.018, 0.040) + vec3(0.06, 0.08, 0.14) * uMoon.w;
-    gAmbTop = mix(ambNight, mix(ambDay, ambTwi, twilight * 0.7), dayAmt) * (1.0 - 0.60 * gStorm);
-    gAmbBot = gAmbTop * 0.55;
+    gLightI = max(sunI, moonI) * (1.0 - 0.60 * gStorm);
+    float dayAmt = smoothstep(-0.22, 0.20, sunUp);
+    float twilight = 1.0 - smoothstep(0.0, 0.45, abs(sunUp + 0.03));
+    vec3 ambDay = vec3(0.66, 0.74, 0.92);
+    vec3 ambTwi = vec3(0.78, 0.50, 0.44);
+    vec3 ambNight = vec3(0.035, 0.045, 0.085) + vec3(0.07, 0.09, 0.15) * uMoon.w;
+    gAmbTop = mix(ambNight, mix(ambDay, ambTwi, twilight * 0.75), dayAmt) * (1.0 - 0.45 * gStorm);
+    gAmbBot = gAmbTop * 0.72;
 }
 
 // Один отсчёт облака: rgb - премультиплицированный цвет, a - поглощение на отрезке dr (блоки).
@@ -120,18 +120,19 @@ vec4 cloudSample(vec3 p, float h, float dr, float phase, int oct, int lsm, float
         float hl = (pl.y - uLayer.x) / uLayer.y;
         od += cloudDensity(pl, hl, 2, 0.0) * ls;
     }
-    float Ts = exp(-od * uLayer.w * 1.6);
-    vec3 sunTerm = gLightCol * gLightI * (Ts * phase * 0.62 + 0.10 * pow(Ts, 0.4));
+    float Ts = exp(-od * uLayer.w * 1.1);
+    float ms = 0.30 + 0.70 * Ts;                      // многократное рассеяние: тень внутри облака не чёрная
+    vec3 sunTerm = gLightCol * gLightI * (ms * phase * 0.50 + 0.22 * pow(Ts, 0.4) + 0.10);
     vec3 amb = mix(gAmbBot, gAmbTop, clamp(h, 0.0, 1.0));
     vec3 lum = sunTerm + amb;
     float l0 = dot(lum, vec3(0.30, 0.59, 0.11));
-    lum = mix(lum, vec3(l0) * vec3(0.85, 0.90, 1.0), gStorm * 0.7);   // грозовые тучи: серо-свинцовый оттенок
+    lum = mix(lum, vec3(l0) * vec3(0.85, 0.90, 1.0), gStorm * 0.6);
     float absorb = 1.0 - exp(-d * dr * uLayer.w);
     return vec4(lum * absorb, absorb);
 }
 
 void main() {
-    vec3 rel = (InvViewMat * vec4(vView, 0.0)).xyz;   // вектор от камеры в мировых осях
+    vec3 rel = (InvViewMat * vec4(vView, 0.0)).xyz;
     float t = length(rel);
     vec3 dir = rel / max(t, 1.0e-4);
     initLight();
@@ -184,14 +185,15 @@ void main() {
     float skyA = clamp(glow * 0.85 + haze, 0.0, 0.85);
     vec3 skyC = gc * glow * 0.85 + vec3(0.72, 0.82, 0.95) * haze;
 
-    // дальнее поле: тот же слой, но только дальше дистанции оболочек (ближе рисуются оболочки с проверкой глубины)
+    // дальнее поле: тот же слой, но только дальше дистанции оболочек. На большой дистанции растворяется в дымке,
+    // иначе шум на скользящем луче даёт радиальные полосы (алиасинг).
     float cloudA = 0.0;
     vec3 cloudC = vec3(0.0);
     if (abs(dir.y) > 0.003 && uCloud.x > 0.02) {
         float ta = (H0 - uCam.y) / dir.y;
         float tb = (H0 + TH - uCam.y) / dir.y;
         float tn = max(min(ta, tb), max(uLayer.z, 0.0));
-        float tf = min(max(ta, tb), 30000.0);
+        float tf = min(max(ta, tb), 4500.0);
         if (tf > tn) {
             int steps = int(uQual.x);
             float dt = (tf - tn) / float(steps);
@@ -210,15 +212,15 @@ void main() {
                     Tr *= 1.0 - s.a;
                 }
             }
-            float fade = smoothstep(0.003, 0.05, abs(dir.y));
-            float hz = 1.0 - exp(-0.5 * (tn + tf) * 0.00035);
+            float fade = smoothstep(0.01, 0.12, abs(dir.y)) * (1.0 - smoothstep(1500.0, 4500.0, tn));
+            float hz = 1.0 - exp(-0.5 * (tn + tf) * 0.0005);
             vec3 hazeC = gAmbTop * 1.25 + gLightCol * gLightI * 0.12;
             cloudA = (1.0 - Tr) * fade;
             cloudC = mix(L, hazeC * (1.0 - Tr), hz * 0.6) * fade;
         }
     }
 
-    // ---------- перистые облака: тонкие полосы вдоль ветра на большой высоте
+    // ---------- перистые облака
     float cirrA = 0.0;
     vec3 cirrC = vec3(0.0);
     if (dir.y > 0.02 && uCloud2.y > 0.01) {
@@ -233,12 +235,11 @@ void main() {
         cirrC = cirrA * (gLightCol * gLightI * 0.9 + gAmbTop * 0.6);
     }
 
-    // ---------- гало 22 градуса при морозе и влажности (на перистых)
+    // ---------- гало 22 градуса
     float ang = acos(clamp(dot(dir, sunDir), -1.0, 1.0));
     float ring = exp(-pow((ang - 0.3840) / 0.018, 2.0)) * uCloud2.z * (0.4 + 0.6 * clamp(cirrA * 3.0, 0.0, 1.0)) * sunI;
     vec3 haloC = vec3(1.0, 0.95, 0.85) * ring * 0.5;
 
-    // ---------- сборка: облака поверх перистых, поверх градиента неба (премультипликативный цвет)
     vec3 C = cloudC + (1.0 - cloudA) * (cirrC + (1.0 - cirrA) * skyC) + haloC;
     float A = cloudA + (1.0 - cloudA) * (cirrA + (1.0 - cirrA) * skyA);
     A = clamp(A + ring * 0.3, 0.0, 1.0);

@@ -17,9 +17,11 @@
         { "name": "InvViewMat", "type": "matrix4x4", "count": 16, "values": [ 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0 ] },
         { "name": "uSun", "type": "float", "count": 4, "values": [ 0.0, 1.0, 0.0, 1.0 ] },
         { "name": "uMoon", "type": "float", "count": 4, "values": [ 0.0, -1.0, 0.0, 0.3 ] },
-        { "name": "uCloud", "type": "float", "count": 4, "values": [ 0.4, 1.0, 1.7, 1.25 ] },
+        { "name": "uCloud", "type": "float", "count": 4, "values": [ 0.4, 1.0, 0.06, 3.0 ] },
         { "name": "uCloud2", "type": "float", "count": 4, "values": [ 0.0, 0.3, 0.0, 0.0 ] },
         { "name": "uWind", "type": "float", "count": 4, "values": [ 0.0, 0.0, 0.0, 0.0 ] },
-        { "name": "uQual", "type": "float", "count": 4, "values": [ 18.0, 4.0, 1.0, 2.0 ] }
+        { "name": "uQual", "type": "float", "count": 4, "values": [ 14.0, 4.0, 1.0, 2.0 ] },
+        { "name": "uCam", "type": "float", "count": 4, "values": [ 0.0, 64.0, 0.0, 0.0 ] },
+        { "name": "uLayer", "type": "float", "count": 4, "values": [ 200.0, 60.0, 600.0, 0.07 ] }
     ]
 }

@@ -1,5 +1,6 @@
 package com.realclimate.client;
 
+import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.shaders.Uniform;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.BufferBuilder;
@@ -36,7 +37,11 @@ import org.joml.Vector3f;
  * Рисуются набором сферических «оболочек» вокруг камеры от дальней к ближней на стадии AFTER_PARTICLES
  * с тестом глубины: рельеф закрывает облака железом, сквозь облака можно пройти. Купол на AFTER_SKY рисует
  * только закатные градиенты, почти прозрачные перистые и гало: солнце, луна и звёзды не перекрываются.
- * Сбой оболочек пробуется повторить: /realclimate skydebug показывает состояние неба, skyreset сбрасывает сбои.
+ *
+ * Важно про смешивание: BlendMode майнкрафта помнит последний применённый режим и пропускает повторную установку.
+ * Если после кадра вызвать RenderSystem.disableBlend(), то со второго кадра смешивание шейдера не включается и
+ * всё рисуется без прозрачности (чёрное небо, чёрные облака). Поэтому смешивание задаётся явно перед каждым выводом.
+ * /realclimate skydebug показывает состояние неба, skyreset сбрасывает сбои.
  */
 @Mod.EventBusSubscriber(modid = RealClimate.MODID, value = Dist.CLIENT)
 public final class CloudRenderer {
@@ -143,6 +148,14 @@ public final class CloudRenderer {
 
     private static double lerp(double a, double b, double t) {
         return a + (b - a) * t;
+    }
+
+    /** Явное премультиплицированное смешивание, не полагаясь на кэш BlendMode шейдера. */
+    private static void enablePremultBlend() {
+        RenderSystem.enableBlend();
+        RenderSystem.blendFuncSeparate(
+                GlStateManager.SourceFactor.ONE, GlStateManager.DestFactor.ONE_MINUS_SRC_ALPHA,
+                GlStateManager.SourceFactor.ONE, GlStateManager.DestFactor.ONE_MINUS_SRC_ALPHA);
     }
 
     @SubscribeEvent
@@ -393,6 +406,7 @@ public final class CloudRenderer {
             RenderSystem.disableDepthTest();
             RenderSystem.depthMask(false);
             RenderSystem.disableCull();
+            enablePremultBlend();
             BufferBuilder bb = Tesselator.getInstance().getBuilder();
             bb.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION);
             for (int r = 0; r < RINGS; r++) {
@@ -500,6 +514,7 @@ public final class CloudRenderer {
             RenderSystem.enableDepthTest();
             RenderSystem.depthMask(false);
             RenderSystem.disableCull();
+            enablePremultBlend();
             BufferUploader.drawWithShader(rb);
             restoreState();
             shellFrames++;

@@ -11,6 +11,7 @@ uniform vec4 uWind;    // x, y - смещение облаков по x и z (б
 uniform vec4 uQual;    // w - выборок света
 uniform vec4 uCam;     // xyz - позиция камеры в мире (блоки), w - режим: 0 купол (небо), 1 оболочка (облака в мире)
 uniform vec4 uLayer;   // x - основание облаков (блоки), y - макс. высота облаков, z - дальность оболочек, w - коэффициент ослабления
+uniform vec4 uSky;     // rgb - цвет неба, какой сейчас рисует игра (с учётом времени суток и погоды)
 
 out vec4 fragColor;
 
@@ -59,8 +60,6 @@ float fbm(vec3 p, int oct) {
     return s;
 }
 
-// Плотность отдельных облаков (плавная, без кубиков). Крупный шум решает, где есть облако
-// (острова, между ними просветы), средний - высоту и бугристость вершины, мелкий - рваные края.
 float cloudDensity(vec3 p, float h, int oct, float detailOn) {
     vec3 q = p;
     q.xz -= uWind.xy;
@@ -73,7 +72,7 @@ float cloudDensity(vec3 p, float h, int oct, float detailOn) {
     float hh = (p.y - uLayer.x) / uLayer.y;
     float n3 = vnoise(q * vec3(0.022, 0.034, 0.022) + vec3(0.0, uCloud2.w * 0.004, 0.0));
     float top = (m * m * (3.0 - 2.0 * m)) * (0.50 + 0.65 * n3);
-    float d = clamp((top - hh) * 3.2, 0.0, 1.0) * smoothstep(0.0, 0.30, hh);   // основание растут плавно, без жёсткой плоскости
+    float d = clamp((top - hh) * 3.2, 0.0, 1.0) * smoothstep(0.0, 0.30, hh);
     if (d <= 0.0) {
         return 0.0;
     }
@@ -87,7 +86,8 @@ float hg(float cosT, float g) {
     return (1.0 - g2) / pow(1.0 + g2 - 2.0 * g * cosT, 1.5) / (4.0 * PI);
 }
 
-// Свет: солнце или луна, рассеянный свет неба. Облака не бывают чёрными даже ночью, на закате подсвечиваются.
+// Свет: солнце или луна + рассеянный свет неба. Фоновый свет берётся из реального цвета неба в игре,
+// поэтому облака всегда согласованы с небом и не бывают чёрными даже когда небо тёмное.
 void initLight() {
     vec3 sunDir = normalize(uSun.xyz);
     vec3 moonDir = normalize(uMoon.xyz);
@@ -103,15 +103,14 @@ void initLight() {
     float dayAmt = smoothstep(-0.22, 0.20, sunUp);
     float twilight = 1.0 - smoothstep(0.0, 0.45, abs(sunUp + 0.03));
     float twB = twilight * step(-0.30, sunUp);
-    vec3 ambDay = vec3(0.66, 0.74, 0.92);
-    vec3 ambTwi = vec3(0.78, 0.50, 0.44);
-    vec3 ambNight = vec3(0.085, 0.095, 0.160) + vec3(0.08, 0.10, 0.16) * uMoon.w;
-    vec3 amb = mix(ambNight, mix(ambDay, ambTwi, twilight * 0.75), dayAmt) + vec3(0.55, 0.30, 0.24) * twB * 0.30;
-    gAmbTop = amb * (1.0 - 0.45 * gStorm);
+    vec3 sky = uSky.rgb;
+    vec3 skyAmb = mix(vec3(dot(sky, vec3(0.33))), sky, 0.45);
+    vec3 amb = skyAmb + vec3(0.075, 0.082, 0.115) + vec3(0.06, 0.08, 0.13) * uMoon.w * (1.0 - dayAmt)
+             + vec3(0.55, 0.30, 0.24) * twB * 0.25;
+    gAmbTop = amb * (1.0 - 0.30 * gStorm);
     gAmbBot = gAmbTop * 0.72;
 }
 
-// Один отсчёт облака: rgb - премультиплицированный цвет, a - поглощение на отрезке dr (блоки).
 vec4 cloudSample(vec3 p, float h, float dr, float phase, int lsm) {
     float d = cloudDensity(p, h, 3, 0.0);
     if (d <= 0.003) {
@@ -132,7 +131,7 @@ vec4 cloudSample(vec3 p, float h, float dr, float phase, int lsm) {
     vec3 amb = mix(gAmbBot, gAmbTop, clamp(h, 0.0, 1.0));
     vec3 lum = sunTerm + amb;
     float l0 = dot(lum, vec3(0.30, 0.59, 0.11));
-    lum = mix(lum, vec3(l0) * vec3(0.85, 0.90, 1.0), gStorm * 0.6);
+    lum = mix(lum, vec3(l0) * vec3(0.85, 0.90, 1.0), gStorm * 0.5);
     float absorb = 1.0 - exp(-d * dr * uLayer.w);
     return vec4(lum * absorb, absorb);
 }
@@ -145,10 +144,8 @@ void main() {
     float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
     int lsm = int(uQual.w);
 
-    // ---------- оболочки: только облака в мире (глубину проверяет железо)
     if (uCam.w > 0.5) {
         float dr = t * uCloud.z + uCloud.w;
-        // сдвиг отсчёта разный у соседних оболочек: вместо колец получается мелкая зернистость
         float jit = fract(dither + t * 0.61803);
         float ts = t + (jit - 0.5) * dr;
         vec3 p = uCam.xyz + dir * ts;
@@ -170,7 +167,6 @@ void main() {
         return;
     }
 
-    // ---------- купол: закатный градиент, перистые (почти прозрачные), гало. Солнце, луну и звёзды не перекрывает.
     vec3 sunDir = normalize(uSun.xyz);
     float sunUp = sunDir.y;
     float sunI = uSun.w * smoothstep(-0.14, 0.06, sunUp);
@@ -203,7 +199,7 @@ void main() {
         cirrA = c * 0.45 * f2;
         cirrC = cirrA * (gLightCol * gLightI * 0.9 + gAmbTop * 0.6);
     }
-    float cirrOcc = cirrA * 0.10;   // перистые добавляют свет, но почти не закрывают звёзды и луну
+    float cirrOcc = cirrA * 0.10;
 
     float ang = acos(clamp(dot(dir, sunDir), -1.0, 1.0));
     float ring = exp(-pow((ang - 0.3840) / 0.018, 2.0)) * uCloud2.z * (0.4 + 0.6 * clamp(cirrA * 3.0, 0.0, 1.0)) * sunI;

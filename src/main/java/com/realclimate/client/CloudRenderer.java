@@ -36,7 +36,7 @@ import org.joml.Vector3f;
  * Рисуются набором сферических «оболочек» вокруг камеры от дальней к ближней на стадии AFTER_PARTICLES
  * с тестом глубины: рельеф закрывает облака железом, сквозь облака можно пройти. Купол на AFTER_SKY рисует
  * только закатные градиенты, почти прозрачные перистые и гало: солнце, луна и звёзды не перекрываются.
- * Сбой оболочек пробуется повторить: /realclimate skydebug показывает причину, skyreset сбрасывает.
+ * Сбой оболочек пробуется повторить: /realclimate skydebug показывает состояние неба, skyreset сбрасывает сбои.
  */
 @Mod.EventBusSubscriber(modid = RealClimate.MODID, value = Dist.CLIENT)
 public final class CloudRenderer {
@@ -101,6 +101,9 @@ public final class CloudRenderer {
     private static double fMoonW;
     private static double fTime;
     private static double fCamY;
+    private static double fSkyR = 0.5D;
+    private static double fSkyG = 0.6D;
+    private static double fSkyB = 0.9D;
     private static final Vector3f F_SUN = new Vector3f(0.0F, 1.0F, 0.0F);
     private static final Vector3f F_MOON = new Vector3f(0.0F, -1.0F, 0.0F);
     private static double fRMax = 600.0D;
@@ -167,10 +170,18 @@ public final class CloudRenderer {
     }
 
     private static String debugText() {
-        return String.format(java.util.Locale.ROOT,
-                "Небо: failed=%b shellsFailed=%b (попыток %d) ошибка=%s | купол-кадров=%d оболочек-кадров=%d квадов=%d оболочек=%d rMax=%.0f | покрытие=%.2f слой y=%.0f..%.0f камера y=%.0f гроза=%.2f перистые=%.2f данные погоды=%b",
-                failed, shellsFailed, shellFailCount, lastError, domeFrames, shellFrames, lastQuads, shellR.length,
+        Minecraft mc = Minecraft.getInstance();
+        ClientLevel lv = mc.level;
+        long dayTime = lv == null ? -1L : lv.getDayTime();
+        double starB = lv == null ? -1.0D : lv.getStarBrightness(1.0F);
+        String base = String.format(java.util.Locale.ROOT,
+                "Небо: failed=%b shellsFailed=%b ошибка=%s | кадров купол=%d оболочек=%d квадов=%d оболочек=%d rMax=%.0f | покрытие=%.2f слой y=%.0f..%.0f камера y=%.0f гроза=%.2f перистые=%.2f погода=%b",
+                failed, shellsFailed, lastError, domeFrames, shellFrames, lastQuads, shellR.length,
                 fRMax, fCover, fBase, fBase + fThick, fCamY, fStorm, fCirrus, SkyWeatherState.valid());
+        String sky = String.format(java.util.Locale.ROOT,
+                " || время суток (тики)=%d высота солнца=%.2f луны=%.2f яркость звёзд=%.2f цвет неба=%.2f/%.2f/%.2f SkyCapture=%b",
+                dayTime % 24000L, F_SUN.y, F_MOON.y, starB, fSkyR, fSkyG, fSkyB, SkyCapture.ready());
+        return base + sky;
     }
 
     @SubscribeEvent
@@ -219,13 +230,13 @@ public final class CloudRenderer {
         set4("uQual", fHigh ? 14.0D : 8.0D, fHigh ? 4.0D : 3.0D, fHigh ? 1.0D : 0.0D, fHigh ? 2.0D : 1.0D);
         set4("uCam", cam.x, cam.y, cam.z, mode);
         set4("uLayer", fBase, fThick, rMaxForShells, fExt);
+        set4("uSky", fSkyR, fSkyG, fSkyB, 1.0D);
     }
 
     private static void ensureShells(double rMax, boolean high) {
         if (Math.abs(rMax - shellBuiltRMax) < 1.0D && high == shellBuiltHigh && shellR.length > 0) {
             return;
         }
-        // частые оболочки: меньше полос при разумной стоимости
         double k = high ? 0.035D : 0.07D;
         double m = high ? 2.5D : 4.0D;
         double r = high ? 12.0D : 14.0D;
@@ -359,6 +370,14 @@ public final class CloudRenderer {
 
             Vec3 cp = e.getCamera().getPosition();
             fCamY = cp.y;
+            try {
+                Vec3 sc = lv.getSkyColor(cp, pt);
+                fSkyR = sc.x;
+                fSkyG = sc.y;
+                fSkyB = sc.z;
+            } catch (Throwable ignored) {
+                // остаётся прошлый цвет неба
+            }
             Matrix4f pose = e.getPoseStack().last().pose();
             applyCommon(pose, cp, 0.0D, rMax);
 

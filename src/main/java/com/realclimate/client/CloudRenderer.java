@@ -32,15 +32,11 @@ import org.joml.Matrix4f;
 import org.joml.Vector3f;
 
 /**
- * Облака как объект мира, а не картинка на небе.
- * Слой лежит на абсолютных высотах мира (основание порядка y=170..210, толщина 45..120 блоков), поэтому до него можно
- * долететь или дойти по горам, и пройти сквозь него.
- *
- * Ближняя часть (от камеры до rMax блоков) рисуется набором сферических «оболочек» вокруг камеры от дальней
- * к ближней на стадии AFTER_PARTICLES с включённым тестом глубины: каждая оболочка - один отсчёт объёма на луче,
- * а железо само отбрасывает отсчёты, закрытые рельефом. Дальнее поле (за rMax) и закатные градиенты,
- * перистые и гало рисует купол на стадии AFTER_SKY. Сбой оболочек пробуется повторить, причина
- * видна в /realclimate skydebug, сброс - /realclimate skyreset.
+ * Отдельные кубические облака в мире (на абсолютных высотах y=215..310), с объёмным светом.
+ * Рисуются набором сферических «оболочек» вокруг камеры от дальней к ближней на стадии AFTER_PARTICLES
+ * с тестом глубины: рельеф закрывает облака железом, сквозь облака можно пройти. Купол на AFTER_SKY рисует
+ * только закатные градиенты, перистые и гало: солнце, луна и звёзды не перекрываются сплошным слоем.
+ * Сбой оболочек пробуется повторить: /realclimate skydebug показывает причину, skyreset сбрасывает.
  */
 @Mod.EventBusSubscriber(modid = RealClimate.MODID, value = Dist.CLIENT)
 public final class CloudRenderer {
@@ -209,7 +205,7 @@ public final class CloudRenderer {
         }
     }
 
-    private static void applyCommon(Matrix4f pose, Vec3 cam, double mode, double rMaxForDome) {
+    private static void applyCommon(Matrix4f pose, Vec3 cam, double mode, double rMaxForShells) {
         Matrix4f inv = new Matrix4f(pose).invert();
         Uniform uInv = shader.getUniform("InvViewMat");
         if (uInv != null) {
@@ -222,7 +218,7 @@ public final class CloudRenderer {
         set4("uWind", windX, windZ, 0.0D, 0.0D);
         set4("uQual", fHigh ? 14.0D : 8.0D, fHigh ? 4.0D : 3.0D, fHigh ? 1.0D : 0.0D, fHigh ? 2.0D : 1.0D);
         set4("uCam", cam.x, cam.y, cam.z, mode);
-        set4("uLayer", fBase, fThick, rMaxForDome, fExt);
+        set4("uLayer", fBase, fThick, rMaxForShells, fExt);
     }
 
     private static void ensureShells(double rMax, boolean high) {
@@ -231,7 +227,7 @@ public final class CloudRenderer {
         }
         double k = high ? 0.06D : 0.11D;
         double m = high ? 3.0D : 5.0D;
-        double r = high ? 7.0D : 9.0D;
+        double r = high ? 12.0D : 14.0D;
         float[] tmp = new float[128];
         int n = 0;
         while (r < rMax && n < tmp.length) {
@@ -322,10 +318,11 @@ public final class CloudRenderer {
                 eff = Math.max(eff, 0.55D + 0.35D * rain);
             }
             double thick = smoothstep(0.55D, 0.92D, eff);
-            fBase = lerp(212.0D, 168.0D, thick);
-            fThick = lerp(46.0D, 118.0D, thick);
-            fDensity = lerp(0.95D, 1.45D, thick);
-            fExt = lerp(0.060D, 0.085D, thick);
+            // основание выше ванильных облаков (192): до них можно долететь, вершины грозовых до y~310
+            fBase = lerp(240.0D, 214.0D, thick);
+            fThick = lerp(46.0D, 96.0D, thick);
+            fDensity = 1.0D;
+            fExt = lerp(0.034D, 0.050D, thick);
             fStorm = clamp(Math.max(rain * 0.8D, thunder) + thick * 0.22D, 0.0D, 1.0D);
             fCirrus = clamp(1.0D - eff * 1.35D, 0.0D, 1.0D) * 0.85D * (0.4D + 0.6D * sHum);
             fCover = clamp(Math.pow(eff, 0.9D) + 0.12D * thick, 0.0D, 1.0D);
@@ -356,7 +353,6 @@ public final class CloudRenderer {
             ensureShells(rMax, fHigh);
             frameReady = true;
 
-            // после сбоя оболочек пробуем снова через время
             if (shellsFailed && shellFailCount < MAX_RETRIES && System.currentTimeMillis() >= shellRetryAtMs) {
                 shellsFailed = false;
             }
@@ -364,7 +360,7 @@ public final class CloudRenderer {
             Vec3 cp = e.getCamera().getPosition();
             fCamY = cp.y;
             Matrix4f pose = e.getPoseStack().last().pose();
-            applyCommon(pose, cp, 0.0D, shellsFailed ? 0.0D : rMax);
+            applyCommon(pose, cp, 0.0D, rMax);
 
             for (int i = 0; i < DOME.length; i += 3) {
                 Vector3f v = new Vector3f(DOME[i] * RADIUS, DOME[i + 1] * RADIUS, DOME[i + 2] * RADIUS);

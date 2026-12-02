@@ -32,10 +32,10 @@ import org.joml.Matrix4f;
 import org.joml.Vector3f;
 
 /**
- * Отдельные кубические облака в мире (на абсолютных высотах y=215..310), с объёмным светом.
+ * Отдельные облака в мире (на абсолютных высотах y=215..310), с объёмным светом.
  * Рисуются набором сферических «оболочек» вокруг камеры от дальней к ближней на стадии AFTER_PARTICLES
  * с тестом глубины: рельеф закрывает облака железом, сквозь облака можно пройти. Купол на AFTER_SKY рисует
- * только закатные градиенты, перистые и гало: солнце, луна и звёзды не перекрываются сплошным слоем.
+ * только закатные градиенты, почти прозрачные перистые и гало: солнце, луна и звёзды не перекрываются.
  * Сбой оболочек пробуется повторить: /realclimate skydebug показывает причину, skyreset сбрасывает.
  */
 @Mod.EventBusSubscriber(modid = RealClimate.MODID, value = Dist.CLIENT)
@@ -51,7 +51,7 @@ public final class CloudRenderer {
     private static final double WIND_VISUAL = 0.8D;
     private static final double WIND_MIN = 0.8D;
     private static final int SEG_S = 48;
-    private static final int MAX_QUADS = 30000;
+    private static final int MAX_QUADS = 100000;
     private static final int MAX_RETRIES = 6;
 
     private static final float[] DOME = buildDome();
@@ -225,10 +225,11 @@ public final class CloudRenderer {
         if (Math.abs(rMax - shellBuiltRMax) < 1.0D && high == shellBuiltHigh && shellR.length > 0) {
             return;
         }
-        double k = high ? 0.06D : 0.11D;
-        double m = high ? 3.0D : 5.0D;
+        // частые оболочки: меньше полос при разумной стоимости
+        double k = high ? 0.035D : 0.07D;
+        double m = high ? 2.5D : 4.0D;
         double r = high ? 12.0D : 14.0D;
-        float[] tmp = new float[128];
+        float[] tmp = new float[160];
         int n = 0;
         while (r < rMax && n < tmp.length) {
             tmp[n++] = (float) r;
@@ -318,7 +319,6 @@ public final class CloudRenderer {
                 eff = Math.max(eff, 0.55D + 0.35D * rain);
             }
             double thick = smoothstep(0.55D, 0.92D, eff);
-            // основание выше ванильных облаков (192): до них можно долететь, вершины грозовых до y~310
             fBase = lerp(240.0D, 214.0D, thick);
             fThick = lerp(46.0D, 96.0D, thick);
             fDensity = 1.0D;

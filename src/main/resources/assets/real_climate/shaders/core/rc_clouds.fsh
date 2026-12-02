@@ -8,15 +8,13 @@ uniform vec4 uMoon;    // xyz - направление на луну, w - ярк
 uniform vec4 uCloud;   // x - покрытие, y - плотность, z - шаг оболочек (доля дистанции), w - шаг оболочек (блоки)
 uniform vec4 uCloud2;  // x - грозовая тьма, y - перистые, z - гало, w - время (с)
 uniform vec4 uWind;    // x, y - смещение облаков по x и z (блоки)
-uniform vec4 uQual;    // z - детализация, w - выборок света
+uniform vec4 uQual;    // w - выборок света
 uniform vec4 uCam;     // xyz - позиция камеры в мире (блоки), w - режим: 0 купол (небо), 1 оболочка (облака в мире)
 uniform vec4 uLayer;   // x - основание облаков (блоки), y - макс. высота облаков, z - дальность оболочек, w - коэффициент ослабления
 
 out vec4 fragColor;
 
 const float PI = 3.14159265;
-// размер «кубика» облака в блоках (стиль кубических облаков Minecraft, но с объёмным светом)
-const vec3 VOX = vec3(14.0, 9.0, 14.0);
 
 vec3 gLightDir;
 vec3 gLightCol;
@@ -61,23 +59,26 @@ float fbm(vec3 p, int oct) {
     return s;
 }
 
-// Плотность отдельных кубических облаков. Сэмплируется в центре кубика (вокселя), поэтому грани кубические.
-// Крупномасштабный шум решает, где есть облако (острова, между ними просветы), один высоту и бугристость вершины.
+// Плотность отдельных облаков (плавная, без кубиков). Крупный шум решает, где есть облако
+// (острова, между ними просветы), средний - высоту и бугристость вершины, мелкий - рваные края.
 float cloudDensity(vec3 p, float h, int oct, float detailOn) {
     vec3 q = p;
-    q.xz -= uWind.xy;                                   // облака плывут как целое, воксели движутся вместе с ними
-    vec3 pq = (floor(q / VOX) + 0.5) * VOX;
-    float b = fbm(vec3(pq.x * 0.0040, 5.3, pq.z * 0.0040), 3);     // острова облаков ~250 блоков
-    float th = mix(0.70, 0.46, uCloud.x);               // покрытие реальной погоды = доля неба под облаками (максимум ~половина, просветы остаются)
+    q.xz -= uWind.xy;
+    float b = fbm(vec3(q.x * 0.0040, 5.3, q.z * 0.0040), 3);
+    float th = mix(0.70, 0.46, uCloud.x);
     float m = clamp((b - th) / 0.20, 0.0, 1.0);
     if (m <= 0.0) {
         return 0.0;
     }
-    float hh = (pq.y - uLayer.x) / uLayer.y;            // 0..1 по высоте вокселя
-    float n3 = vnoise(pq * vec3(0.030, 0.045, 0.030) + vec3(0.0, uCloud2.w * 0.004, 0.0));
-    float top = (m * m * (3.0 - 2.0 * m)) * (0.50 + 0.65 * n3);   // у края низко, в ядре высоко, бугристая вершина
-    float d = clamp((top - hh) * 5.0, 0.0, 1.0) * smoothstep(0.0, 0.10, hh + 0.04);   // плоское основание
-    d *= 0.78 + 0.22 * hash13(floor(q / VOX));          // лёгкая разница между кубиками
+    float hh = (p.y - uLayer.x) / uLayer.y;
+    float n3 = vnoise(q * vec3(0.022, 0.034, 0.022) + vec3(0.0, uCloud2.w * 0.004, 0.0));
+    float top = (m * m * (3.0 - 2.0 * m)) * (0.50 + 0.65 * n3);
+    float d = clamp((top - hh) * 3.2, 0.0, 1.0) * smoothstep(0.0, 0.30, hh);   // основание растут плавно, без жёсткой плоскости
+    if (d <= 0.0) {
+        return 0.0;
+    }
+    float er = vnoise(q * vec3(0.075, 0.100, 0.075) + vec3(7.1, 0.0, 2.3));
+    d = clamp(d * (0.55 + 0.90 * er) - 0.10, 0.0, 1.0);
     return d * uCloud.y;
 }
 
@@ -86,7 +87,7 @@ float hg(float cosT, float g) {
     return (1.0 - g2) / pow(1.0 + g2 - 2.0 * g * cosT, 1.5) / (4.0 * PI);
 }
 
-// Свет: солнце или луна, рассеянный свет неба.
+// Свет: солнце или луна, рассеянный свет неба. Облака не бывают чёрными даже ночью, на закате подсвечиваются.
 void initLight() {
     vec3 sunDir = normalize(uSun.xyz);
     vec3 moonDir = normalize(uMoon.xyz);
@@ -101,10 +102,12 @@ void initLight() {
     gLightI = max(sunI, moonI) * (1.0 - 0.60 * gStorm);
     float dayAmt = smoothstep(-0.22, 0.20, sunUp);
     float twilight = 1.0 - smoothstep(0.0, 0.45, abs(sunUp + 0.03));
+    float twB = twilight * step(-0.30, sunUp);
     vec3 ambDay = vec3(0.66, 0.74, 0.92);
     vec3 ambTwi = vec3(0.78, 0.50, 0.44);
-    vec3 ambNight = vec3(0.050, 0.060, 0.105) + vec3(0.07, 0.09, 0.15) * uMoon.w;
-    gAmbTop = mix(ambNight, mix(ambDay, ambTwi, twilight * 0.75), dayAmt) * (1.0 - 0.45 * gStorm);
+    vec3 ambNight = vec3(0.085, 0.095, 0.160) + vec3(0.08, 0.10, 0.16) * uMoon.w;
+    vec3 amb = mix(ambNight, mix(ambDay, ambTwi, twilight * 0.75), dayAmt) + vec3(0.55, 0.30, 0.24) * twB * 0.30;
+    gAmbTop = amb * (1.0 - 0.45 * gStorm);
     gAmbBot = gAmbTop * 0.72;
 }
 
@@ -145,7 +148,9 @@ void main() {
     // ---------- оболочки: только облака в мире (глубину проверяет железо)
     if (uCam.w > 0.5) {
         float dr = t * uCloud.z + uCloud.w;
-        float ts = t + (dither - 0.5) * dr;
+        // сдвиг отсчёта разный у соседних оболочек: вместо колец получается мелкая зернистость
+        float jit = fract(dither + t * 0.61803);
+        float ts = t + (jit - 0.5) * dr;
         vec3 p = uCam.xyz + dir * ts;
         float h = (p.y - uLayer.x) / uLayer.y;
         if (h <= 0.0 || h >= 1.0) {
@@ -157,7 +162,6 @@ void main() {
         if (s.a < 0.003) {
             discard;
         }
-        // дымка: чем дальше, тем сильнее облако растворяется в цвет неба; вокруг камеры видно чётко
         float hz = 1.0 - exp(-t * 0.0045);
         vec3 hazeC = gAmbTop * 1.25 + gLightCol * gLightI * 0.12;
         s.rgb = mix(s.rgb, hazeC * s.a, hz * 0.75);
@@ -166,7 +170,7 @@ void main() {
         return;
     }
 
-    // ---------- купол: небо как было (закатный градиент, перистые, гало); солнце, луна и звёзды не трогаем
+    // ---------- купол: закатный градиент, перистые (почти прозрачные), гало. Солнце, луну и звёзды не перекрывает.
     vec3 sunDir = normalize(uSun.xyz);
     float sunUp = sunDir.y;
     float sunI = uSun.w * smoothstep(-0.14, 0.06, sunUp);
@@ -199,13 +203,14 @@ void main() {
         cirrA = c * 0.45 * f2;
         cirrC = cirrA * (gLightCol * gLightI * 0.9 + gAmbTop * 0.6);
     }
+    float cirrOcc = cirrA * 0.10;   // перистые добавляют свет, но почти не закрывают звёзды и луну
 
     float ang = acos(clamp(dot(dir, sunDir), -1.0, 1.0));
     float ring = exp(-pow((ang - 0.3840) / 0.018, 2.0)) * uCloud2.z * (0.4 + 0.6 * clamp(cirrA * 3.0, 0.0, 1.0)) * sunI;
     vec3 haloC = vec3(1.0, 0.95, 0.85) * ring * 0.5;
 
-    vec3 C = cirrC + (1.0 - cirrA) * skyC + haloC;
-    float A = cirrA + (1.0 - cirrA) * skyA;
-    A = clamp(A + ring * 0.3, 0.0, 1.0);
+    vec3 C = cirrC + (1.0 - cirrOcc) * skyC + haloC;
+    float A = cirrOcc + (1.0 - cirrOcc) * skyA;
+    A = clamp(A + ring * 0.1, 0.0, 1.0);
     fragColor = vec4(C, A);
 }

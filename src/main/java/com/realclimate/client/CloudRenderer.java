@@ -122,6 +122,16 @@ public final class CloudRenderer {
     private CloudRenderer() {
     }
 
+    /** Для теней мира: если небо уже рисовалось в этом кадре, параметры облаков актуальны. */
+    public static boolean shadowDataReady() {
+        return domeFrames > 0 && !failed;
+    }
+
+    /** Параметры облаков для тени на земле: {покрытие, плотность, основание, толщина, ослабление, ветер x, ветер z, время}. */
+    public static double[] shadowParams() {
+        return new double[] {fCover, fDensity, fBase, fThick, fExt, windX, windZ, fTime};
+    }
+
     private static float[] buildDome() {
         float[] d = new float[(RINGS + 1) * (SEG + 1) * 3];
         int k = 0;

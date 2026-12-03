@@ -1,0 +1,27 @@
+{
+    "blend": {
+        "func": "add",
+        "srcrgb": "srcalpha",
+        "dstrgb": "1-srcalpha"
+    },
+    "vertex": "real_climate:rc_shadow",
+    "fragment": "real_climate:rc_shadow",
+    "attributes": [
+        "Position"
+    ],
+    "samplers": [
+        { "name": "HeightMap" }
+    ],
+    "uniforms": [
+        { "name": "ProjMat", "type": "matrix4x4", "count": 16, "values": [ 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0 ] },
+        { "name": "InvViewMat", "type": "matrix4x4", "count": 16, "values": [ 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0 ] },
+        { "name": "uCamMod", "type": "float", "count": 4, "values": [ 0.0, 64.0, 0.0, 64.0 ] },
+        { "name": "uCamAbs", "type": "float", "count": 4, "values": [ 0.0, 64.0, 0.0, 0.0 ] },
+        { "name": "uLight", "type": "float", "count": 4, "values": [ 0.0, 1.0, 0.0, 0.0 ] },
+        { "name": "uShadow", "type": "float", "count": 4, "values": [ 0.6, 80.0, 36.0, 0.0 ] },
+        { "name": "uCloud", "type": "float", "count": 4, "values": [ 0.0, 1.0, 0.0, 0.0 ] },
+        { "name": "uCloud2", "type": "float", "count": 4, "values": [ 0.0, 0.0, 0.0, 0.0 ] },
+        { "name": "uWind", "type": "float", "count": 4, "values": [ 0.0, 0.0, 0.0, 0.0 ] },
+        { "name": "uLayer", "type": "float", "count": 4, "values": [ 240.0, 60.0, 0.0, 0.04 ] }
+    ]
+}

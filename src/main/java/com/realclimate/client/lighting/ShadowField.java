@@ -154,7 +154,8 @@ public final class ShadowField {
                         run = false;
                         continue;
                     }
-                    double h = col.isEmpty() ? (fluid ? st.getFluidState().getHeight() : 1.0D) : col.max(Direction.Axis.Y);
+                    double h = col.isEmpty() ? (fluid ? st.getFluidState().getHeight(lv, pos) : 1.0D)
+                            : col.max(Direction.Axis.Y);
                     double ty = yy + h;
                     if (!have) {
                         int lb = st.getLightBlock(lv, pos);

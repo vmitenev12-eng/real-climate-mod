@@ -262,6 +262,11 @@ public final class RaytracedShadowRenderer {
 
     private static void scanStaticShadowCasters(ClientLevel level, Vec3 camPos, double maxShadowDist, boolean skyMode) {
         CACHED_BLOCK_CASTERS.clear();
+        // Тени от блоков берёт на себя WorldShadowRenderer (поле высот, привязанное к миру). Старый скан вокруг игрока
+        // с лимитом на 720 блоков давал тени, которые «бегали» за игроком, поэтому при активной новой системе он пропускается.
+        if (WorldShadowRenderer.isActive()) {
+            return;
+        }
         int blockRadius = Mth.clamp((int) (maxShadowDist * 0.75D), 28, 96);
         int baseX = Mth.floor(camPos.x) & ~1;
         int baseY = Mth.floor(camPos.y);

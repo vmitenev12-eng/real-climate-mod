@@ -12,12 +12,17 @@ import com.realclimate.client.CloudRenderer;
 import com.realclimate.client.SkyCapture;
 import com.realclimate.client.SkySettings;
 import com.realclimate.climate.MoonService;
+import java.util.ArrayList;
+import java.util.List;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.ShaderInstance;
 import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.client.event.RegisterClientCommandsEvent;
@@ -33,8 +38,7 @@ import org.joml.Vector3f;
 /**
  * Тени всего мира от солнца и луны по направлению, каким их рисует небо. Поле высот из блоков хранится в координатах мира
  * (ShadowField), приёмник тени - сетка поверх земли вокруг камеры, а сама тень считается в шейдере трассировкой луча
- * от точки к светилу по этому полю (+ тени от облаков). Смещение игрока не меняет тени: меняется только то,
- * какая часть мира покрыта сеткой.
+ * от точки к светилу по этому полю, через коробки сущностей и через облака. Смещение игрока не меняет тени.
  * Команды: /realclimate shadows on|off, /realclimate shadowdebug.
  */
 @Mod.EventBusSubscriber(modid = "real_climate", value = Dist.CLIENT, bus = Mod.EventBusSubscriber.Bus.FORGE)
@@ -43,11 +47,14 @@ public final class WorldShadowRenderer {
 
     private static final Logger LOGGER = LogManager.getLogger("real_climate");
     private static final int MAX_QUADS = 40000;
+    private static final int MAX_BOXES = 24;
+    private static final float[] BOXES = new float[MAX_BOXES * 6];
 
     private static boolean failed;
     private static boolean userOn = true;
     private static String lastError = "нет";
     private static int lastQuads;
+    private static int lastBoxes;
     private static double lastIntensity;
     private static boolean lastIsSun = true;
     private static float lastLightY;
@@ -86,9 +93,9 @@ public final class WorldShadowRenderer {
                         })))
                 .then(Commands.literal("shadowdebug").executes(ctx -> {
                     say(String.format(java.util.Locale.ROOT,
-                            "Тени: активны=%b сбой=%b ошибка=%s шейдер=%b | кадров=%d квадов=%d снято чанков=%d | свет: %s сила=%.2f высота источника=%.2f",
-                            isActive(), failed, lastError, shader != null, frames, lastQuads, ShadowField.sampledChunks(),
-                            lastIsSun ? "солнце" : "луна", lastIntensity, lastLightY));
+                            "Тени: активны=%b сбой=%b ошибка=%s шейдер=%b | кадров=%d квадов=%d сущностей=%d снято чанков=%d | свет: %s сила=%.2f высота источника=%.2f",
+                            isActive(), failed, lastError, shader != null, frames, lastQuads, lastBoxes,
+                            ShadowField.sampledChunks(), lastIsSun ? "солнце" : "луна", lastIntensity, lastLightY));
                     return 1;
                 })));
     }
@@ -144,6 +151,46 @@ public final class WorldShadowRenderer {
         }
     }
 
+    /** Сущности рядом с камерой (включая игрока, мобов и транспорт из любых модов) → коробки относительно камеры. */
+    private static int collectBoxes(ClientLevel lv, Vec3 cp, float pt) {
+        double range = 56.0D;
+        AABB search = new AABB(cp, cp).inflate(range);
+        List<Entity> list = new ArrayList<>();
+        for (Entity en : lv.getEntities((Entity) null, search)) {
+            if (en.isInvisible() || en.isSpectator() || en instanceof ItemEntity || en.isRemoved()) {
+                continue;
+            }
+            AABB b = en.getBoundingBox();
+            if (b.getXsize() < 0.15D || b.getYsize() < 0.15D) {
+                continue;
+            }
+            list.add(en);
+        }
+        list.sort((a, b) -> Double.compare(a.distanceToSqr(cp), b.distanceToSqr(cp)));
+        int n = 0;
+        for (Entity en : list) {
+            if (n >= MAX_BOXES) {
+                break;
+            }
+            double lx = net.minecraft.util.Mth.lerp(pt, en.xOld, en.getX()) - en.getX();
+            double ly = net.minecraft.util.Mth.lerp(pt, en.yOld, en.getY()) - en.getY();
+            double lz = net.minecraft.util.Mth.lerp(pt, en.zOld, en.getZ()) - en.getZ();
+            AABB b = en.getBoundingBox().move(lx, ly, lz);
+            int o = n * 6;
+            BOXES[o] = (float) (b.minX - cp.x);
+            BOXES[o + 1] = (float) (b.minY - cp.y);
+            BOXES[o + 2] = (float) (b.minZ - cp.z);
+            BOXES[o + 3] = (float) (b.maxX - cp.x);
+            BOXES[o + 4] = (float) (b.maxY - cp.y);
+            BOXES[o + 5] = (float) (b.maxZ - cp.z);
+            n++;
+        }
+        for (int i = n * 6; i < BOXES.length; i++) {
+            BOXES[i] = 0.0F;
+        }
+        return n;
+    }
+
     private static void render(RenderLevelStageEvent e, Minecraft mc, ClientLevel lv) {
         float pt = e.getPartialTick();
         Vec3 cp = e.getCamera().getPosition();
@@ -186,10 +233,16 @@ public final class WorldShadowRenderer {
         }
         double mx = ((cp.x % 512.0D) + 512.0D) % 512.0D;
         double mz = ((cp.z % 512.0D) + 512.0D) % 512.0D;
+        int nBoxes = collectBoxes(lv, cp, pt);
+        lastBoxes = nBoxes;
         set4("uCamMod", mx, cp.y, mz, radius);
         set4("uCamAbs", cp.x, cp.y, cp.z, 0.0D);
         set4("uLight", light.x, light.y, light.z, intensity);
-        set4("uShadow", useSun ? 0.62D : 0.40D, 80.0D, 36.0D, 0.0D);
+        set4("uShadow", useSun ? 0.62D : 0.40D, 80.0D, 36.0D, nBoxes);
+        Uniform ub = shader.getUniform("uBoxes");
+        if (ub != null) {
+            ub.set(BOXES);
+        }
         double[] cl = CloudRenderer.shadowParams();
         set4("uCloud", cl[0], cl[1], 0.0D, 0.0D);
         set4("uCloud2", 0.0D, 0.0D, 0.0D, cl[7]);

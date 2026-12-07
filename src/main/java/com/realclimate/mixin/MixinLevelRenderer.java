@@ -4,6 +4,7 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.math.Axis;
 import com.realclimate.client.RealStarField;
+import com.realclimate.client.SkyCapture;
 import com.realclimate.client.SkySettings;
 import com.realclimate.climate.ClimateConfig;
 import com.realclimate.climate.Geo;
@@ -14,6 +15,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.util.Mth;
 import org.joml.Matrix4f;
+import org.joml.Vector3f;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -151,7 +153,8 @@ public class MixinLevelRenderer {
 
     /**
      * 5. Ставим луну на реальный угловой отрыв от солнца (чтобы она появлялась днем в четвертях)
-     * и приглушаем её яркость на светлом небе.
+     * и делаем её днём бледной и полупрозрачной: смешивание у неба аддитивное, поэтому яркость и непрозрачность
+     * снижаются вместе. Рядом с солнцем луна ещё бледнее: её засвечивает ореол солнца.
      */
     @Inject(
         method = "renderSky",
@@ -179,8 +182,22 @@ public class MixinLevelRenderer {
 
         float sunHeight = Mth.cos(mc.level.getTimeOfDay(partialTick) * ((float) Math.PI * 2F));
         float daylight = Mth.clamp(sunHeight * 2.0F + 0.5F, 0.0F, 1.0F);
-        float tone = Mth.lerp(daylight, 1.0F, 0.45F);
-        RenderSystem.setShaderColor(tone, tone, tone, 1.0F);
+
+        // Днём луна видна слабо и слегка голубовато, как в жизни
+        float tone = Mth.lerp(daylight, 1.0F, 0.30F);
+        float alpha = Mth.lerp(daylight, 1.0F, 0.55F);
+
+        // Рядом с солнцем (меньше ~35 градусов) луна ещё бледнее: её перебивает свет солнца
+        float wash = 1.0F;
+        if (daylight > 0.05F && SkyCapture.ready()) {
+            Vector3f s = SkyCapture.sunDir();
+            Vector3f m = SkyCapture.moonDir();
+            float sepDeg = (float) Math.toDegrees(Math.acos(Mth.clamp(s.dot(m), -1.0F, 1.0F)));
+            float k = Mth.clamp((sepDeg - 6.0F) / 29.0F, 0.0F, 1.0F);
+            wash = Mth.lerp(k * k * (3.0F - 2.0F * k), Mth.lerp(daylight, 1.0F, 0.35F), 1.0F);
+        }
+        tone *= wash;
+        RenderSystem.setShaderColor(tone * 0.92F, tone * 0.96F, tone, alpha);
     }
 
     /**

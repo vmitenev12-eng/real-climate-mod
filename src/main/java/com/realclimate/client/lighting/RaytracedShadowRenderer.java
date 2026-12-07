@@ -167,11 +167,16 @@ public final class RaytracedShadowRenderer {
         RenderSystem.setShader(GameRenderer::getPositionColorShader);
 
         boolean hasVertices = false;
+        // Тени сущностей при активной новой системе считает WorldShadowRenderer (луч к коробкам), иначе получается двойное затемнение.
+        boolean newSystemHandlesEntities = WorldShadowRenderer.isActive() && skyMode;
         try {
             builder.begin(VertexFormat.Mode.TRIANGLES, DefaultVertexFormat.POSITION_COLOR);
 
             AABB searchBox = new AABB(camPos, camPos).inflate(maxShadowDist);
             for (Entity entity : level.getEntities(null, searchBox)) {
+                if (newSystemHandlesEntities) {
+                    break;
+                }
                 if (entity == viewer && Minecraft.getInstance().options.getCameraType().isFirstPerson()) {
                     continue;
                 }

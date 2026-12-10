@@ -4,15 +4,16 @@ in vec3 vView;
 
 uniform sampler2D HeightMap;   // RGBA8: R,G - верхняя граница препятствия (16 бит), B - толщина, A - непрозрачность
 uniform mat4 InvViewMat;
-uniform vec4 uCamMod;   // x,z - позиция камеры по модулю 512 (текстура замкнута в кольцо), y - высота, w - радиус действия
-uniform vec4 uCamAbs;   // абсолютная позиция камеры (для шума облаков)
-uniform vec4 uLight;    // xyz - направление на источник света (солнце или луна), w - его сила 0..1
-uniform vec4 uShadow;   // x - макс. тёмность тени, y - макс. длина луча, z - число шагов, w - число объектов (сущностей)
+uniform vec4 uCamMod;   // x,z - позиция камеры по модулю 512, y - высота, w - радиус действия
+uniform vec4 uCamAbs;   // абсолютная позиция камеры (для облаков)
+uniform vec4 uLight;    // xyz - направление на солнце/луну, w - её сила 0..1 (0 - нет небесного света)
+uniform vec4 uShadow;   // x - макс. тёмность тени, y - макс. длина луча, z - число шагов, w - число сущностей
 uniform vec4 uCloud;    // x - покрытие облаков, y - плотность
-uniform vec4 uCloud2;   // w - время
+uniform vec4 uCloud2;   // x - число точечных источников света, w - время
 uniform vec4 uWind;     // xy - смещение облаков
 uniform vec4 uLayer;    // x - основание облаков, y - толщина, w - коэффициент ослабления
 uniform float uBoxes[144];  // до 24 сущностей: min.xyz, max.xyz относительно камеры
+uniform float uLights[16];  // до 4 точечных источников: xyz относительно камеры, w - яркость 0..1
 
 out vec4 fragColor;
 
@@ -78,8 +79,15 @@ vec4 hfetch(vec2 xz) {
     return texture(HeightMap, (mod(floor(xz), 512.0) + 0.5) / 512.0);
 }
 
-// Луч от точки ro по направлению rd проходит через коробку [bmin, bmax]?
-float rayBox(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax) {
+// Верхняя граница и низ препятствия в колонке
+vec2 columnTopBot(vec4 s) {
+    float top = (floor(s.r * 255.0 + 0.5) * 256.0 + floor(s.g * 255.0 + 0.5)) / 64.0 - 128.0;
+    float thick = s.b > 0.995 ? 1000.0 : floor(s.b * 255.0 + 0.5);
+    return vec2(top, top - thick);
+}
+
+// Луч от ro по направлению rd проходит через коробку [bmin, bmax] раньше, чем через tmax?
+float rayBox(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax, float tmax) {
     vec3 inv = vec3(1.0) / rd;
     vec3 t0 = (bmin - ro) * inv;
     vec3 t1 = (bmax - ro) * inv;
@@ -87,103 +95,166 @@ float rayBox(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax) {
     vec3 tmx = max(t0, t1);
     float tn = max(max(tmn.x, tmn.y), tmn.z);
     float tf = min(min(tmx.x, tmx.y), tmx.z);
-    return (tf > max(tn, 0.0)) ? 1.0 : 0.0;
+    float tn0 = max(tn, 0.0);
+    return (tf > tn0 && tn0 < tmax) ? 1.0 : 0.0;
+}
+
+vec3 safeDir(vec3 d) {
+    if (abs(d.x) < 1.0e-4) {
+        d.x = 1.0e-4;
+    }
+    if (abs(d.y) < 1.0e-4) {
+        d.y = 1.0e-4;
+    }
+    if (abs(d.z) < 1.0e-4) {
+        d.z = 1.0e-4;
+    }
+    return d;
 }
 
 void main() {
     vec3 rel = (InvViewMat * vec4(vView, 0.0)).xyz;
     float dist = length(rel);
     float fade = 1.0 - smoothstep(uCamMod.w * 0.65, uCamMod.w, dist);
-    if (fade <= 0.001 || uLight.w <= 0.001) {
+    int nl = int(uCloud2.x + 0.5);
+    bool sunOn = uLight.w > 0.001;
+    if (fade <= 0.001 || (!sunOn && nl == 0)) {
         discard;
     }
     vec3 L = normalize(uLight.xyz);
     vec3 p = vec3(uCamMod.x + rel.x, uCamMod.y + rel.y, uCamMod.z + rel.z);
-
-    // Размытие краёв: направление луча слегка смещается в пределах «диска солнца», смещение своё у каждого пикселя.
-    // Чем дальше препятствие, тем шире полутень, точно как в жизни.
-    float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    float ign2 = fract(ign * 7.3137 + 0.3719);
-    vec3 up = abs(L.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-    vec3 T = normalize(cross(up, L));
-    vec3 B = cross(L, T);
-    float ang = ign * 6.2831853;
-    float rad = sqrt(ign2) * 0.050;
-    vec3 Lj = normalize(L + (T * cos(ang) + B * sin(ang)) * rad);
-
-    // ---------- тень от рельефа, деревьев, построек: луч от точки к солнцу по мировому полю высот ----------
-    float shadow = 0.0;
-    float t = 0.7;
-    int steps = int(uShadow.z);
-    for (int i = 0; i < 48; i++) {
-        if (i >= steps || t > uShadow.y || shadow > 0.97) {
-            break;
-        }
-        vec3 q = p + Lj * t;
-        q.y += 0.10;
-        vec4 s = hfetch(q.xz);
-        if (s.a > 0.0) {
-            float top = (floor(s.r * 255.0 + 0.5) * 256.0 + floor(s.g * 255.0 + 0.5)) / 64.0 - 128.0;
-            float thick = s.b > 0.995 ? 1000.0 : floor(s.b * 255.0 + 0.5);
-            float bot = top - thick;
-            float d = top - q.y;
-            // полутень растёт с расстоянием, снаружи от препятствия узко (нет ложного затенения ровной земли)
-            float inside = smoothstep(-(0.10 + 0.03 * t), 0.45 + 0.14 * t, d);
-            float aboveBottom = smoothstep(bot - 0.15, bot + 0.45, q.y);
-            shadow = max(shadow, s.a * inside * aboveBottom);
-        }
-        t = t * 1.06 + 0.5;
-    }
-
-    // ---------- тени от сущностей (мобы, игрок, транспорт из любых модов): луч через их коробки ----------
     int nb = int(uShadow.w);
-    if (nb > 0 && shadow < 0.97) {
-        vec3 rd = Lj;
-        if (abs(rd.x) < 1.0e-4) {
-            rd.x = 1.0e-4;
-        }
-        if (abs(rd.y) < 1.0e-4) {
-            rd.y = 1.0e-4;
-        }
-        if (abs(rd.z) < 1.0e-4) {
-            rd.z = 1.0e-4;
-        }
-        vec3 ro = rel + vec3(0.0, 0.06, 0.0);
-        float es = 0.0;
-        for (int i = 0; i < 24; i++) {
-            if (i >= nb) {
+    vec3 roBox = rel + vec3(0.0, 0.06, 0.0);
+
+    float shadow = 0.0;
+    float cloudSh = 0.0;
+
+    if (sunOn) {
+        // Размытие краёв: направление луча слегка смещается в пределах «диска солнца», смещение своё у каждого пикселя.
+        float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+        float ign2 = fract(ign * 7.3137 + 0.3719);
+        vec3 up = abs(L.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        vec3 T = normalize(cross(up, L));
+        vec3 B = cross(L, T);
+        float ang = ign * 6.2831853;
+        float rad = sqrt(ign2) * 0.050;
+        vec3 Lj = normalize(L + (T * cos(ang) + B * sin(ang)) * rad);
+
+        // рельеф, деревья, постройки
+        float t = 0.7;
+        int steps = int(uShadow.z);
+        for (int i = 0; i < 48; i++) {
+            if (i >= steps || t > uShadow.y || shadow > 0.97) {
                 break;
             }
-            int o = i * 6;
-            vec3 bmin = vec3(uBoxes[o], uBoxes[o + 1], uBoxes[o + 2]);
-            vec3 bmax = vec3(uBoxes[o + 3], uBoxes[o + 4], uBoxes[o + 5]);
-            float core = rayBox(ro, rd, bmin, bmax);
-            float soft = rayBox(ro, rd, bmin - vec3(0.30), bmax + vec3(0.30));
-            es = max(es, max(core * 0.85, soft * 0.45));
-        }
-        shadow = max(shadow, es);
-    }
-
-    // ---------- тень облаков: оптическая плотность слоя по лучу к солнцу ----------
-    float cloudSh = 0.0;
-    if (uCloud.x > 0.02 && L.y > 0.04) {
-        vec3 pa = uCamAbs.xyz + rel;
-        float t0 = (uLayer.x - pa.y) / L.y;
-        float t1 = (uLayer.x + uLayer.y - pa.y) / L.y;
-        if (t1 > 0.0) {
-            t0 = max(t0, 0.0);
-            float seg = (t1 - t0) / 3.0;
-            float od = 0.0;
-            for (int k = 0; k < 3; k++) {
-                vec3 pc = pa + L * (t0 + (float(k) + 0.5) * seg);
-                od += cloudDensity(pc) * seg;
+            vec3 q = p + Lj * t;
+            q.y += 0.10;
+            vec4 s = hfetch(q.xz);
+            if (s.a > 0.0) {
+                vec2 tb = columnTopBot(s);
+                float d = tb.x - q.y;
+                float inside = smoothstep(-(0.10 + 0.03 * t), 0.45 + 0.14 * t, d);
+                float aboveBottom = smoothstep(tb.y - 0.15, tb.y + 0.45, q.y);
+                shadow = max(shadow, s.a * inside * aboveBottom);
             }
-            cloudSh = 1.0 - exp(-od * uLayer.w * 1.1);
+            t = t * 1.06 + 0.5;
+        }
+
+        // сущности (мобы, игрок, транспорт из любых модов)
+        if (nb > 0 && shadow < 0.97) {
+            vec3 rd = safeDir(Lj);
+            float es = 0.0;
+            for (int i = 0; i < 24; i++) {
+                if (i >= nb) {
+                    break;
+                }
+                int o = i * 6;
+                vec3 bmin = vec3(uBoxes[o], uBoxes[o + 1], uBoxes[o + 2]);
+                vec3 bmax = vec3(uBoxes[o + 3], uBoxes[o + 4], uBoxes[o + 5]);
+                float core = rayBox(roBox, rd, bmin, bmax, 1000.0);
+                float soft = rayBox(roBox, rd, bmin - vec3(0.30), bmax + vec3(0.30), 1000.0);
+                es = max(es, max(core * 0.85, soft * 0.45));
+            }
+            shadow = max(shadow, es);
+        }
+
+        // тень облаков
+        if (uCloud.x > 0.02 && L.y > 0.04) {
+            vec3 pa = uCamAbs.xyz + rel;
+            float c0 = (uLayer.x - pa.y) / L.y;
+            float c1 = (uLayer.x + uLayer.y - pa.y) / L.y;
+            if (c1 > 0.0) {
+                c0 = max(c0, 0.0);
+                float seg = (c1 - c0) / 3.0;
+                float od = 0.0;
+                for (int k = 0; k < 3; k++) {
+                    vec3 pc = pa + L * (c0 + (float(k) + 0.5) * seg);
+                    od += cloudDensity(pc) * seg;
+                }
+                cloudSh = 1.0 - exp(-od * uLayer.w * 1.1);
+            }
         }
     }
 
-    float sh = max(shadow, cloudSh * 0.85);
-    float a = sh * uShadow.x * uLight.w * fade;
+    // ---------- точечные источники света (факелы, лава, лампы): луч к источнику через рельеф и сущностей ----------
+    float torchSh = 0.0;
+    if (nl > 0) {
+        float tsum = 0.0;
+        float tocc = 0.0;
+        int nbt = min(nb, 8);
+        for (int i = 0; i < 4; i++) {
+            if (i >= nl) {
+                break;
+            }
+            vec3 lp = vec3(uLights[i * 4], uLights[i * 4 + 1], uLights[i * 4 + 2]);
+            float em = uLights[i * 4 + 3];
+            vec3 d = lp - rel;
+            float dl = length(d);
+            float range = 5.0 + 11.0 * em;
+            if (dl > range || dl < 0.8) {
+                continue;
+            }
+            float att = pow(1.0 - dl / range, 1.5) * em;
+            vec3 dn = d / dl;
+            float occ = 0.0;
+            float tt = 0.7;
+            for (int k = 0; k < 10; k++) {
+                if (tt > dl - 0.7 || occ > 0.97) {
+                    break;
+                }
+                vec3 q = p + dn * tt;
+                q.y += 0.25;
+                vec4 s = hfetch(q.xz);
+                if (s.a > 0.0) {
+                    vec2 tb = columnTopBot(s);
+                    float ins = smoothstep(-0.05, 0.40, tb.x - q.y) * smoothstep(tb.y - 0.15, tb.y + 0.40, q.y);
+                    occ = max(occ, s.a * ins);
+                }
+                tt = tt * 1.18 + 0.45;
+            }
+            if (nbt > 0 && occ < 0.97) {
+                vec3 rd = safeDir(dn);
+                for (int b = 0; b < 8; b++) {
+                    if (b >= nbt) {
+                        break;
+                    }
+                    int o = b * 6;
+                    vec3 bmin = vec3(uBoxes[o], uBoxes[o + 1], uBoxes[o + 2]);
+                    vec3 bmax = vec3(uBoxes[o + 3], uBoxes[o + 4], uBoxes[o + 5]);
+                    occ = max(occ, rayBox(roBox, rd, bmin, bmax, dl - 0.5) * 0.85);
+                }
+            }
+            tsum += att;
+            tocc += att * occ;
+        }
+        if (tsum > 0.001) {
+            torchSh = (tocc / tsum) * clamp(tsum * 1.6, 0.0, 1.0);
+        }
+    }
+
+    float aSun = sunOn ? max(shadow, cloudSh * 0.85) * uShadow.x * uLight.w : 0.0;
+    float aTorch = torchSh * 0.62 * (1.0 - clamp(uLight.w * 1.4, 0.0, 0.85));
+    float a = max(aSun, aTorch) * fade;
     if (a < 0.004) {
         discard;
     }

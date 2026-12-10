@@ -16,19 +16,15 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
-import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
-import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
-import net.minecraft.world.phys.shapes.VoxelShape;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.client.event.RenderLevelStageEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
@@ -37,11 +33,14 @@ import net.minecraftforge.fml.common.Mod;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 
+/**
+ * Только объёмные лучи света («просветы»). Старые тени-пятна (квадраты под блоками и круги под сущностями) удалены:
+ * все тени теперь считает WorldShadowRenderer.
+ */
 @Mod.EventBusSubscriber(modid = "real_climate", value = Dist.CLIENT, bus = Mod.EventBusSubscriber.Bus.FORGE)
 public final class RaytracedShadowRenderer {
 
     private static final double MAX_RAY_TRACE_DIST = 96.0D;
-    private static final int ELLIPSE_SEGMENTS = 16;
 
     private static final class LightPortal {
         final Vec3 origin;
@@ -57,27 +56,16 @@ public final class RaytracedShadowRenderer {
         }
     }
 
-    private static final class ShadowCaster {
-        final AABB box;
-        final float alphaMult;
-        final float spreadScale;
-
-        ShadowCaster(AABB box, float alphaMult, float spreadScale) {
-            this.box = box;
-            this.alphaMult = alphaMult;
-            this.spreadScale = spreadScale;
-        }
-    }
-
     private static final List<LightPortal> CACHED_LIGHT_PORTALS = new ArrayList<>(160);
-    private static final List<ShadowCaster> CACHED_BLOCK_CASTERS = new ArrayList<>(720);
     private static long lastPortalScanTick = -1L;
-    private static long lastShadowScanTick = -1L;
 
     private RaytracedShadowRenderer() {}
 
     @SubscribeEvent
     public static void onRenderLevelStage(RenderLevelStageEvent event) {
+        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS) {
+            return;
+        }
         if (ModList.get().isLoaded("oculus") || ModList.get().isLoaded("iris")) {
             return;
         }
@@ -90,6 +78,9 @@ public final class RaytracedShadowRenderer {
 
         float partialTick = event.getPartialTick();
         CelestialLightVector.LightState light = CelestialLightVector.compute(partialTick);
+        if (!light.isActive()) {
+            return;
+        }
 
         Camera camera = event.getCamera();
         Vec3 camPos = camera.getPosition();
@@ -98,416 +89,11 @@ public final class RaytracedShadowRenderer {
         int renderChunks = mc.options.getEffectiveRenderDistance();
         double maxShadowDist = Mth.clamp(renderChunks * 14.0D, 48.0D, 192.0D);
 
-        if (event.getStage() == RenderLevelStageEvent.Stage.AFTER_ENTITIES) {
-            poseStack.pushPose();
-            poseStack.translate(-camPos.x, -camPos.y, -camPos.z);
-            Matrix4f matrix = poseStack.last().pose();
-            renderDirectionalShadows(level, mc.player, camPos, matrix, light, maxShadowDist, partialTick);
-            poseStack.popPose();
-        } else if (event.getStage() == RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS) {
-            if (light.isActive()) {
-                poseStack.pushPose();
-                poseStack.translate(-camPos.x, -camPos.y, -camPos.z);
-                Matrix4f matrix = poseStack.last().pose();
-                renderVolumetricLightShafts(level, camPos, camera, matrix, light, maxShadowDist, partialTick);
-                poseStack.popPose();
-            }
-        }
-    }
-
-    private static void renderDirectionalShadows(
-        ClientLevel level, Entity viewer, Vec3 camPos, Matrix4f matrix,
-        CelestialLightVector.LightState light, double maxShadowDist, float partialTick
-    ) {
-        BlockPos camBlock = BlockPos.containing(camPos);
-        int camSky = level.getBrightness(LightLayer.SKY, camBlock);
-
-        Vector3f skyLightDir = null;
-        float baseShadowAlpha = 0.0F;
-        boolean skyMode = false;
-
-        if (light.isActive() && Integer.compare(camSky, 5) != -1) {
-            skyLightDir = new Vector3f(light.toLightDir);
-            float skyFactor = Mth.clamp((camSky - 4) / 10.0F, 0.35F, 1.0F);
-            float effectiveIntensity = Math.max(light.intensity, light.isSun ? 0.52F : 0.28F);
-            baseShadowAlpha = Mth.clamp(effectiveIntensity * skyFactor * (light.isSun ? 0.34F : 0.20F), 0.0F, 0.36F);
-            skyMode = true;
-        } else {
-            baseShadowAlpha = 0.30F;
-        }
-
-        if (Float.compare(baseShadowAlpha, 0.02F) != 1) {
-            return;
-        }
-
-        long gameTick = level.getGameTime();
-        if (gameTick - lastShadowScanTick >= 8L || Long.compare(gameTick, lastShadowScanTick) == -1) {
-            lastShadowScanTick = gameTick;
-            scanStaticShadowCasters(level, camPos, maxShadowDist, skyMode);
-        }
-
-        Tesselator tesselator = Tesselator.getInstance();
-        BufferBuilder builder = tesselator.getBuilder();
-        if (builder.building()) {
-            try {
-                builder.end();
-            } catch (Exception ignored) {
-            }
-        }
-
-        RenderSystem.enableBlend();
-        RenderSystem.blendFuncSeparate(
-            GlStateManager.SourceFactor.SRC_ALPHA,
-            GlStateManager.DestFactor.ONE_MINUS_SRC_ALPHA,
-            GlStateManager.SourceFactor.ONE,
-            GlStateManager.DestFactor.ZERO
-        );
-        RenderSystem.depthMask(false);
-        RenderSystem.disableCull();
-        RenderSystem.setShader(GameRenderer::getPositionColorShader);
-
-        boolean hasVertices = false;
-        // Тени сущностей при активной новой системе считает WorldShadowRenderer (луч к коробкам), иначе получается двойное затемнение.
-        boolean newSystemHandlesEntities = WorldShadowRenderer.isActive() && skyMode;
-        try {
-            builder.begin(VertexFormat.Mode.TRIANGLES, DefaultVertexFormat.POSITION_COLOR);
-
-            AABB searchBox = new AABB(camPos, camPos).inflate(maxShadowDist);
-            for (Entity entity : level.getEntities(null, searchBox)) {
-                if (newSystemHandlesEntities) {
-                    break;
-                }
-                if (entity == viewer && Minecraft.getInstance().options.getCameraType().isFirstPerson()) {
-                    continue;
-                }
-                if (entity.isInvisible()) {
-                    continue;
-                }
-                double distSq = entity.distanceToSqr(camPos);
-                if (Double.compare(distSq, maxShadowDist * maxShadowDist) == 1) {
-                    continue;
-                }
-
-                float distFade = 1.0F - Mth.clamp((float) (Math.sqrt(distSq) / maxShadowDist), 0.0F, 1.0F);
-                float alpha = baseShadowAlpha * 0.95F * distFade;
-                if (Float.compare(alpha, 0.015F) != 1) {
-                    continue;
-                }
-
-                AABB box = entity.getBoundingBoxForCulling();
-                double lerpX = Mth.lerp(partialTick, entity.xOld, entity.getX()) - entity.getX();
-                double lerpY = Mth.lerp(partialTick, entity.yOld, entity.getY()) - entity.getY();
-                double lerpZ = Mth.lerp(partialTick, entity.zOld, entity.getZ()) - entity.getZ();
-                box = box.move(lerpX, lerpY, lerpZ);
-
-                Vector3f toLight = skyMode ? skyLightDir : findLocalLightDirForBox(level, box);
-                if (toLight == null) {
-                    continue;
-                }
-
-                float safeY = Math.max(0.26F, toLight.y);
-                float projScaleX = Mth.clamp(-toLight.x / safeY, -2.5F, 2.5F);
-                float projScaleZ = Mth.clamp(-toLight.z / safeY, -2.5F, 2.5F);
-
-                if (emitSmoothGradientShadow(level, builder, matrix, box, projScaleX, projScaleZ, alpha, 1.25F)) {
-                    hasVertices = true;
-                }
-            }
-
-            double maxDistSq = maxShadowDist * maxShadowDist;
-            for (ShadowCaster caster : CACHED_BLOCK_CASTERS) {
-                double dx = (caster.box.minX + caster.box.maxX) * 0.5D - camPos.x;
-                double dy = caster.box.minY - camPos.y;
-                double dz = (caster.box.minZ + caster.box.maxZ) * 0.5D - camPos.z;
-                double distSq = dx * dx + dy * dy + dz * dz;
-                if (Double.compare(distSq, maxDistSq) == 1) {
-                    continue;
-                }
-
-                float distFade = 1.0F - Mth.clamp((float) (Math.sqrt(distSq) / maxShadowDist), 0.0F, 1.0F);
-                float alpha = baseShadowAlpha * caster.alphaMult * distFade;
-                if (Float.compare(alpha, 0.015F) != 1) {
-                    continue;
-                }
-
-                Vector3f toLight = skyMode ? skyLightDir : findLocalLightDirForBox(level, caster.box);
-                if (toLight == null) {
-                    continue;
-                }
-
-                float safeY = Math.max(0.26F, toLight.y);
-                float projScaleX = Mth.clamp(-toLight.x / safeY, -2.5F, 2.5F);
-                float projScaleZ = Mth.clamp(-toLight.z / safeY, -2.5F, 2.5F);
-
-                if (emitSmoothGradientShadow(level, builder, matrix, caster.box, projScaleX, projScaleZ, alpha, caster.spreadScale)) {
-                    hasVertices = true;
-                }
-            }
-
-            if (hasVertices) {
-                tesselator.end();
-            } else {
-                try {
-                    builder.end();
-                } catch (Exception ignored) {
-                }
-            }
-        } finally {
-            if (builder.building()) {
-                try {
-                    builder.end();
-                } catch (Exception ignored) {
-                }
-            }
-            RenderSystem.enableCull();
-            RenderSystem.depthMask(true);
-            RenderSystem.disableBlend();
-        }
-    }
-
-    private static void scanStaticShadowCasters(ClientLevel level, Vec3 camPos, double maxShadowDist, boolean skyMode) {
-        CACHED_BLOCK_CASTERS.clear();
-        // Тени от блоков берёт на себя WorldShadowRenderer (поле высот, привязанное к миру). Старый скан вокруг игрока
-        // с лимитом на 720 блоков давал тени, которые «бегали» за игроком, поэтому при активной новой системе он пропускается.
-        if (WorldShadowRenderer.isActive()) {
-            return;
-        }
-        int blockRadius = Mth.clamp((int) (maxShadowDist * 0.75D), 28, 96);
-        int baseX = Mth.floor(camPos.x) & ~1;
-        int baseY = Mth.floor(camPos.y);
-        int baseZ = Mth.floor(camPos.z) & ~1;
-
-        BlockPos.MutableBlockPos mPos = new BlockPos.MutableBlockPos();
-        int stepXZ = blockRadius > 56 ? 2 : 1;
-
-        for (int dx = -blockRadius; dx <= blockRadius; dx += stepXZ) {
-            for (int dz = -blockRadius; dz <= blockRadius; dz += stepXZ) {
-                for (int dy = -28; dy <= 18; dy++) {
-                    mPos.set(baseX + dx, baseY + dy, baseZ + dz);
-                    BlockState state = level.getBlockState(mPos);
-                    if (state.isAir() || !state.getFluidState().isEmpty()) {
-                        continue;
-                    }
-
-                    boolean isLeaf = state.getBlock() instanceof LeavesBlock;
-                    boolean isLog = state.is(BlockTags.LOGS);
-                    boolean isMini = MiniBlockIntegration.isLikelyMiniBlock(state);
-                    boolean isFullBlock = !isLeaf && !isLog && !isMini && state.isCollisionShapeFullBlock(level, mPos);
-
-                    if (!isLeaf && !isLog && !isMini && !isFullBlock) {
-                        VoxelShape col = state.getCollisionShape(level, mPos);
-                        if (col.isEmpty()) {
-                            continue;
-                        }
-                    }
-
-                    if (skyMode) {
-                        int sky = level.getBrightness(LightLayer.SKY, mPos.above());
-                        if (Integer.compare(sky, 8) == -1) {
-                            continue;
-                        }
-                    } else {
-                        int blockLight = Math.max(
-                            level.getBrightness(LightLayer.BLOCK, mPos.above()),
-                            level.getBrightness(LightLayer.BLOCK, mPos.below())
-                        );
-                        if (Integer.compare(blockLight, 5) == -1) {
-                            continue;
-                        }
-                    }
-
-                    if (isFullBlock) {
-                        if ((dx & 1) != 0 || (dz & 1) != 0) {
-                            continue;
-                        }
-                        boolean exposedSide = !level.getBlockState(mPos.north()).isSolidRender(level, mPos.north())
-                            || !level.getBlockState(mPos.south()).isSolidRender(level, mPos.south())
-                            || !level.getBlockState(mPos.east()).isSolidRender(level, mPos.east())
-                            || !level.getBlockState(mPos.west()).isSolidRender(level, mPos.west());
-                        boolean airAbove = level.getBlockState(mPos.above()).isAir();
-                        if (exposedSide && (airAbove || !skyMode)) {
-                            AABB wallBox = new AABB(
-                                mPos.getX(), mPos.getY(), mPos.getZ(),
-                                mPos.getX() + 1.0D, mPos.getY() + 1.0D, mPos.getZ() + 1.0D
-                            );
-                            CACHED_BLOCK_CASTERS.add(new ShadowCaster(wallBox, 0.48F, 1.45F));
-                        }
-                    } else if (isLeaf) {
-                        if ((dx & 1) != 0 || (dz & 1) != 0) {
-                            continue;
-                        }
-                        BlockState below = level.getBlockState(mPos.below());
-                        if (!(below.getBlock() instanceof LeavesBlock) && !below.isSolidRender(level, mPos.below())) {
-                            AABB canopyBox = new AABB(
-                                mPos.getX() - 0.35D, mPos.getY(), mPos.getZ() - 0.35D,
-                                mPos.getX() + 1.35D, mPos.getY() + 1.0D, mPos.getZ() + 1.35D
-                            );
-                            CACHED_BLOCK_CASTERS.add(new ShadowCaster(canopyBox, 0.42F, 1.75F));
-                        }
-                    } else if (isLog) {
-                        BlockState below = level.getBlockState(mPos.below());
-                        if (!below.is(BlockTags.LOGS)) {
-                            AABB logBox = new AABB(
-                                mPos.getX() + 0.12D, mPos.getY(), mPos.getZ() + 0.12D,
-                                mPos.getX() + 0.88D, mPos.getY() + 3.6D, mPos.getZ() + 0.88D
-                            );
-                            CACHED_BLOCK_CASTERS.add(new ShadowCaster(logBox, 0.88F, 1.35F));
-                        }
-                    } else {
-                        VoxelShape shape = isMini ? state.getShape(level, mPos) : state.getCollisionShape(level, mPos);
-                        for (AABB subBox : shape.toAabbs()) {
-                            if (Double.compare(subBox.getYsize(), 0.20D) == -1) {
-                                continue;
-                            }
-                            AABB worldBox = subBox.move(mPos.getX(), mPos.getY(), mPos.getZ());
-                            CACHED_BLOCK_CASTERS.add(new ShadowCaster(worldBox, 0.80F, 1.25F));
-                        }
-                    }
-
-                    if (CACHED_BLOCK_CASTERS.size() >= 720) {
-                        return;
-                    }
-                }
-            }
-        }
-    }
-
-    private static Vector3f findLocalLightDirForBox(ClientLevel level, AABB box) {
-        int bx = Mth.floor((box.minX + box.maxX) * 0.5D);
-        int by = Mth.floor((box.minY + box.maxY) * 0.5D);
-        int bz = Mth.floor((box.minZ + box.maxZ) * 0.5D);
-
-        int bestScore = 6;
-        BlockPos bestPos = null;
-        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-
-        for (int dx = -12; dx <= 12; dx += 2) {
-            for (int dy = -3; dy <= 10; dy += 2) {
-                for (int dz = -12; dz <= 12; dz += 2) {
-                    pos.set(bx + dx, by + dy, bz + dz);
-                    int bl = level.getBrightness(LightLayer.BLOCK, pos);
-                    if (level.getFluidState(pos).is(FluidTags.LAVA)) {
-                        bl += 4;
-                    }
-                    if (Integer.compare(bl, bestScore) == 1) {
-                        bestScore = bl;
-                        bestPos = pos.immutable();
-                    }
-                }
-            }
-        }
-
-        if (bestPos == null) {
-            return null;
-        }
-        float vx = (float) (bestPos.getX() + 0.5D - (box.minX + box.maxX) * 0.5D);
-        float vy = Math.max(1.8F, (float) (bestPos.getY() + 0.5D - box.minY));
-        float vz = (float) (bestPos.getZ() + 0.5D - (box.minZ + box.maxZ) * 0.5D);
-        Vector3f dir = new Vector3f(vx, vy, vz);
-        if (Float.compare(dir.lengthSquared(), 1e-4F) == -1) {
-            return null;
-        }
-        return dir.normalize();
-    }
-
-    private static boolean emitSmoothGradientShadow(
-        ClientLevel level, BufferBuilder builder, Matrix4f matrix,
-        AABB box, float projScaleX, float projScaleZ, float alpha, float spreadScale
-    ) {
-        double baseX = (box.minX + box.maxX) * 0.5D;
-        double baseZ = (box.minZ + box.maxZ) * 0.5D;
-        double h = box.getYsize();
-
-        double midShiftX = projScaleX * (h * 0.45D);
-        double midShiftZ = projScaleZ * (h * 0.45D);
-        double groundY = findGroundY(level, baseX + midShiftX, box.minY + 0.55D, baseZ + midShiftZ);
-        if (Double.isNaN(groundY)) {
-            return false;
-        }
-
-        float y = (float) (groundY + 0.048D);
-        float bottomHeight = (float) Math.max(0.0D, box.minY - groundY);
-        float topHeight = (float) Math.max(0.08D, box.maxY - groundY);
-
-        float bShiftX = projScaleX * bottomHeight;
-        float bShiftZ = projScaleZ * bottomHeight;
-        float tShiftX = projScaleX * topHeight;
-        float tShiftZ = projScaleZ * topHeight;
-
-        float cx = (float) (baseX + (bShiftX + tShiftX) * 0.5F);
-        float cz = (float) (baseZ + (bShiftZ + tShiftZ) * 0.5F);
-
-        float stretchX = Math.abs(tShiftX - bShiftX) * 0.48F;
-        float stretchZ = Math.abs(tShiftZ - bShiftZ) * 0.48F;
-        float penumbra = Mth.clamp(0.42F + topHeight * 0.07F, 0.42F, 1.05F);
-
-        float rx = ((float) (box.getXsize() * 0.5D) + stretchX + penumbra) * spreadScale;
-        float rz = ((float) (box.getZsize() * 0.5D) + stretchZ + penumbra) * spreadScale;
-
-        float inRx = rx * 0.18F;
-        float inRz = rz * 0.18F;
-        float midAlpha = alpha * 0.55F;
-
-        float sr = 0.02F;
-        float sg = 0.03F;
-        float sb = 0.07F;
-
-        float step = (float) (Math.PI * 2.0D / ELLIPSE_SEGMENTS);
-        for (int i = 0; i < ELLIPSE_SEGMENTS; i++) {
-            float a0 = i * step;
-            float a1 = (i + 1) * step;
-
-            float c0 = Mth.cos(a0);
-            float s0 = Mth.sin(a0);
-            float c1 = Mth.cos(a1);
-            float s1 = Mth.sin(a1);
-
-            float ix0 = cx + c0 * inRx;
-            float iz0 = cz + s0 * inRz;
-            float ix1 = cx + c1 * inRx;
-            float iz1 = cz + s1 * inRz;
-
-            float ox0 = cx + c0 * rx;
-            float oz0 = cz + s0 * rz;
-            float ox1 = cx + c1 * rx;
-            float oz1 = cz + s1 * rz;
-
-            builder.vertex(matrix, cx, y, cz).color(sr, sg, sb, alpha).endVertex();
-            builder.vertex(matrix, ix0, y, iz0).color(sr, sg, sb, midAlpha).endVertex();
-            builder.vertex(matrix, ix1, y, iz1).color(sr, sg, sb, midAlpha).endVertex();
-
-            builder.vertex(matrix, ix0, y, iz0).color(sr, sg, sb, midAlpha).endVertex();
-            builder.vertex(matrix, ox0, y, oz0).color(sr, sg, sb, 0.0F).endVertex();
-            builder.vertex(matrix, ox1, y, oz1).color(sr, sg, sb, 0.0F).endVertex();
-
-            builder.vertex(matrix, ix0, y, iz0).color(sr, sg, sb, midAlpha).endVertex();
-            builder.vertex(matrix, ox1, y, oz1).color(sr, sg, sb, 0.0F).endVertex();
-            builder.vertex(matrix, ix1, y, iz1).color(sr, sg, sb, midAlpha).endVertex();
-        }
-        return true;
-    }
-
-    private static double findGroundY(ClientLevel level, double x, double startY, double z) {
-        int bx = Mth.floor(x);
-        int bz = Mth.floor(z);
-        int startBy = Mth.floor(startY);
-        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos(bx, startBy, bz);
-
-        for (int dy = 0; dy <= 24; dy++) {
-            pos.setY(startBy - dy);
-            BlockState state = level.getBlockState(pos);
-            if (state.isAir() || !state.getFluidState().isEmpty() || state.getBlock() instanceof LeavesBlock) {
-                continue;
-            }
-            VoxelShape shape = state.getCollisionShape(level, pos);
-            if (!shape.isEmpty()) {
-                double top = pos.getY() + shape.max(Direction.Axis.Y);
-                if (Double.compare(top, startY + 0.45D) != 1) {
-                    return top;
-                }
-            }
-        }
-        return Double.NaN;
+        poseStack.pushPose();
+        poseStack.translate(-camPos.x, -camPos.y, -camPos.z);
+        Matrix4f matrix = poseStack.last().pose();
+        renderVolumetricLightShafts(level, camPos, camera, matrix, light, maxShadowDist, partialTick);
+        poseStack.popPose();
     }
 
     private static void renderVolumetricLightShafts(

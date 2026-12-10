@@ -130,7 +130,6 @@ void main() {
     float cloudSh = 0.0;
 
     if (sunOn) {
-        // Размытие краёв: направление луча слегка смещается в пределах «диска солнца», смещение своё у каждого пикселя.
         float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
         float ign2 = fract(ign * 7.3137 + 0.3719);
         vec3 up = abs(L.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
@@ -140,7 +139,6 @@ void main() {
         float rad = sqrt(ign2) * 0.050;
         vec3 Lj = normalize(L + (T * cos(ang) + B * sin(ang)) * rad);
 
-        // рельеф, деревья, постройки
         float t = 0.7;
         int steps = int(uShadow.z);
         for (int i = 0; i < 48; i++) {
@@ -160,7 +158,6 @@ void main() {
             t = t * 1.06 + 0.5;
         }
 
-        // сущности (мобы, игрок, транспорт из любых модов)
         if (nb > 0 && shadow < 0.97) {
             vec3 rd = safeDir(Lj);
             float es = 0.0;
@@ -178,7 +175,6 @@ void main() {
             shadow = max(shadow, es);
         }
 
-        // тень облаков
         if (uCloud.x > 0.02 && L.y > 0.04) {
             vec3 pa = uCamAbs.xyz + rel;
             float c0 = (uLayer.x - pa.y) / L.y;
@@ -196,11 +192,11 @@ void main() {
         }
     }
 
-    // ---------- точечные источники света (факелы, лава, лампы): луч к источнику через рельеф и сущностей ----------
+    // точечные источники света (факелы, лава, лампы)
+    float tsum = 0.0;
+    float tocc = 0.0;
     float torchSh = 0.0;
     if (nl > 0) {
-        float tsum = 0.0;
-        float tocc = 0.0;
         int nbt = min(nb, 8);
         for (int i = 0; i < 4; i++) {
             if (i >= nl) {
@@ -252,8 +248,11 @@ void main() {
         }
     }
 
+    // та часть света от факела, которая доходит до точки: там тень от неба/облаков не должна гасить свет факела
+    float tlit = clamp((tsum - tocc) * 1.4, 0.0, 1.0);
     float aSun = sunOn ? max(shadow, cloudSh * 0.85) * uShadow.x * uLight.w : 0.0;
-    float aTorch = torchSh * 0.62 * (1.0 - clamp(uLight.w * 1.4, 0.0, 0.85));
+    aSun *= (1.0 - 0.85 * tlit);
+    float aTorch = torchSh * 0.75 * (1.0 - clamp(uLight.w * 1.1, 0.0, 0.8));
     float a = max(aSun, aTorch) * fade;
     if (a < 0.004) {
         discard;

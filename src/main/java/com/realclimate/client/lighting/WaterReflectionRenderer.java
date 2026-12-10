@@ -23,12 +23,105 @@ import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.ModList;
 import net.minecraftforge.fml.common.Mod;
 import org.joml.Matrix4f;
-import org.joml.Vector3f;
 
+/**
+ * Блики и отражение неба на воде. Цвет и прозрачность считаются в каждом углу клетки отдельно, поэтому
+ * переходы между клетками плавные (раньше была одна яркость на блок - квадратные «ступеньки»).
+ * Блик состоит из узкой пораженной полосы «дорожки» и мелких искорок на наклонах волн.
+ */
 @Mod.EventBusSubscriber(modid = "real_climate", value = Dist.CLIENT, bus = Mod.EventBusSubscriber.Bus.FORGE)
 public final class WaterReflectionRenderer {
 
+    private static final float[] OUT = new float[4];
+
+    // контекст расчёта на текущий кадр
+    private static double cX;
+    private static double cY;
+    private static double cZ;
+    private static float cTime;
+    private static float cLx;
+    private static float cLy;
+    private static float cLz;
+    private static float cInt;
+    private static float cLr;
+    private static float cLg;
+    private static float cLb;
+    private static float cSkyR;
+    private static float cSkyG;
+    private static float cSkyB;
+    private static float cRadius;
+    private static boolean cLit;
+    private static boolean cSun;
+
     private WaterReflectionRenderer() {}
+
+    /** Цвет и прозрачность блика в одной точке поверхности воды. Результат - в OUT (r,g,b,a). */
+    private static void shade(double px, double py, double pz, float shore) {
+        double tx = cX - px;
+        double ty = cY - py;
+        double tz = cZ - pz;
+        double dist = Math.sqrt(tx * tx + ty * ty + tz * tz);
+        if (ty < 0.08D || dist > cRadius) {
+            OUT[3] = 0.0F;
+            return;
+        }
+        double inv = 1.0D / Math.max(0.25D, dist);
+        float cosT = (float) Math.min(1.0D, Math.max(0.0D, ty * inv));
+        float f1 = 1.0F - cosT;
+        float fres = f1 * f1 * f1;
+        float distFade = 1.0F - (float) (dist / cRadius);
+
+        // волны: высота H и её наклон по x и z (наклон даёт мелкие искорки, а не широкие полосы)
+        float a1 = cTime + (float) (px * 0.42D + pz * 0.34D);
+        float a2 = cTime * 0.85F - (float) (px * 0.28D) + (float) (pz * 0.48D);
+        float a3 = cTime * 1.3F + (float) (px * 0.9D - pz * 0.7D);
+        float h = 0.5F * Mth.sin(a1) + 0.5F * Mth.cos(a2) + 0.25F * Mth.sin(a3);
+        float k = 0.30F;
+        float sx = k * (0.21F * Mth.cos(a1) + 0.14F * Mth.sin(a2) + 0.225F * Mth.cos(a3));
+        float sz = k * (0.17F * Mth.cos(a1) - 0.24F * Mth.sin(a2) - 0.175F * Mth.cos(a3));
+
+        float reflAlpha = fres * distFade * shore * (0.14F + 0.035F * h);
+
+        float specAlpha = 0.0F;
+        if (cLit) {
+            float vx = (float) (tx * inv);
+            float vy = (float) (ty * inv);
+            float vz = (float) (tz * inv);
+            float hx = vx + cLx;
+            float hy = vy + cLy;
+            float hz = vz + cLz;
+            float hl = (float) Math.sqrt(hx * hx + hy * hy + hz * hz);
+            if (hl > 1.0e-4F) {
+                hx /= hl;
+                hy /= hl;
+                hz /= hl;
+                float nl = (float) (1.0D / Math.sqrt(1.0D + sx * sx + sz * sz));
+                float nDotH = Math.max(0.0F, Math.min(1.0F, (hy + sx * hx + sz * hz) * nl));
+                float p2 = nDotH * nDotH;
+                float p4 = p2 * p2;
+                float p8 = p4 * p4;
+                float p16 = p8 * p8;
+                float p32 = p16 * p16;
+                float p64 = p32 * p32;
+                float broad = p16 * 0.10F + p32 * 0.16F;
+                float glint = p64 * 0.70F;
+                float shimmer = 0.80F + 0.20F * Mth.sin(cTime * 2.1F + (float) (px * 0.95D + pz * 0.85D));
+                float eff = Math.max(cInt, cSun ? 0.50F : 0.22F);
+                specAlpha = (broad + glint) * eff * distFade * shore * shimmer * (cSun ? 1.0F : 0.5F);
+            }
+        }
+
+        float total = Math.min(0.70F, reflAlpha + specAlpha);
+        if (total < 0.004F) {
+            OUT[3] = 0.0F;
+            return;
+        }
+        float w = Math.min(1.0F, specAlpha / Math.max(0.001F, total));
+        OUT[0] = cSkyR + (cLr - cSkyR) * w;
+        OUT[1] = cSkyG + (cLg - cSkyG) * w;
+        OUT[2] = cSkyB + (cLb - cSkyB) * w;
+        OUT[3] = total;
+    }
 
     @SubscribeEvent
     public static void onRenderLevelStage(RenderLevelStageEvent event) {
@@ -53,9 +146,23 @@ public final class WaterReflectionRenderer {
         int radius = Mth.clamp(renderChunks * 6, 32, 80);
 
         Vec3 skyColor = level.getSkyColor(camPos, event.getPartialTick());
-        float skyR = Mth.clamp((float) skyColor.x * 1.15F + 0.08F, 0.05F, 0.85F);
-        float skyG = Mth.clamp((float) skyColor.y * 1.15F + 0.12F, 0.08F, 0.92F);
-        float skyB = Mth.clamp((float) skyColor.z * 1.20F + 0.18F, 0.14F, 1.00F);
+        cSkyR = Mth.clamp((float) skyColor.x * 1.15F + 0.08F, 0.05F, 0.85F);
+        cSkyG = Mth.clamp((float) skyColor.y * 1.15F + 0.12F, 0.08F, 0.92F);
+        cSkyB = Mth.clamp((float) skyColor.z * 1.20F + 0.18F, 0.14F, 1.00F);
+        cX = camPos.x;
+        cY = camPos.y;
+        cZ = camPos.z;
+        cRadius = radius;
+        cTime = (level.getGameTime() + event.getPartialTick()) * 0.07F;
+        cLit = light.isActive();
+        cSun = light.isSun;
+        cInt = light.intensity;
+        cLx = light.toLightDir.x;
+        cLy = light.toLightDir.y;
+        cLz = light.toLightDir.z;
+        cLr = light.r;
+        cLg = light.g;
+        cLb = light.b;
 
         PoseStack poseStack = event.getPoseStack();
         poseStack.pushPose();
@@ -79,13 +186,13 @@ public final class WaterReflectionRenderer {
         RenderSystem.polygonOffset(-3.5F, -14.0F);
         RenderSystem.setShader(GameRenderer::getPositionColorShader);
 
-        float timeSec = (level.getGameTime() + event.getPartialTick()) * 0.07F;
         int baseX = Mth.floor(camPos.x);
         int baseY = Mth.floor(camPos.y);
         int baseZ = Mth.floor(camPos.z);
 
         boolean hasQuads = false;
         BlockPos.MutableBlockPos mPos = new BlockPos.MutableBlockPos();
+        float[] c = new float[16];
         try {
             builder.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
 
@@ -101,62 +208,39 @@ public final class WaterReflectionRenderer {
 
                     mPos.set(wx, waterY + 1, wz);
                     int skyLight = level.getBrightness(LightLayer.SKY, mPos);
-                    if (Integer.compare(skyLight, 9) == -1) {
+                    if (skyLight < 9) {
                         continue;
                     }
 
-                    float shoreFade = computeShoreFade(level, mPos, wx, waterY, wz);
-                    if (Float.compare(shoreFade, 0.05F) == -1) {
+                    float shore = computeShoreFade(level, mPos, wx, waterY, wz);
+                    if (shore < 0.05F) {
+                        continue;
+                    }
+
+                    double ddx = camPos.x - (wx + 0.5D);
+                    double ddz = camPos.z - (wz + 0.5D);
+                    if (ddx * ddx + ddz * ddz > (double) radius * radius) {
                         continue;
                     }
 
                     float y = waterY + 0.896F;
-                    double toCamX = camPos.x - (wx + 0.5D);
-                    double toCamY = camPos.y - y;
-                    double toCamZ = camPos.z - (wz + 0.5D);
-                    double distSq = toCamX * toCamX + toCamY * toCamY + toCamZ * toCamZ;
-                    if (Double.compare(distSq, radius * radius) == 1 || Double.compare(toCamY, 0.08D) == -1) {
+                    shade(wx, y, wz, shore);
+                    System.arraycopy(OUT, 0, c, 0, 4);
+                    shade(wx, y, wz + 1.0D, shore);
+                    System.arraycopy(OUT, 0, c, 4, 4);
+                    shade(wx + 1.0D, y, wz + 1.0D, shore);
+                    System.arraycopy(OUT, 0, c, 8, 4);
+                    shade(wx + 1.0D, y, wz, shore);
+                    System.arraycopy(OUT, 0, c, 12, 4);
+
+                    if (c[3] < 0.006F && c[7] < 0.006F && c[11] < 0.006F && c[15] < 0.006F) {
                         continue;
                     }
 
-                    float dist = (float) Math.sqrt(distSq);
-                    float distFade = 1.0F - Mth.clamp(dist / radius, 0.0F, 1.0F);
-                    float cosTheta = Mth.clamp((float) (toCamY / Math.max(0.25D, dist)), 0.0F, 1.0F);
-                    float fresnel = (float) Math.pow(1.0F - cosTheta, 3.0D);
-
-                    float wave = Mth.sin(timeSec + wx * 0.42F + wz * 0.34F) * 0.5F
-                        + Mth.cos(timeSec * 0.85F - wx * 0.28F + wz * 0.48F) * 0.5F;
-
-                    float reflAlpha = fresnel * distFade * shoreFade * (0.18F + 0.03F * wave);
-
-                    float specAlpha = 0.0F;
-                    if (light.isActive()) {
-                        Vector3f vDir = new Vector3f((float) toCamX, (float) toCamY, (float) toCamZ).normalize();
-                        Vector3f hVec = new Vector3f(vDir).add(light.toLightDir).normalize();
-                        float nDotH = Mth.clamp(hVec.y + wave * 0.045F, 0.0F, 1.0F);
-
-                        float broadPath = (float) Math.pow(nDotH, 8.0D) * 0.36F;
-                        float sharpGlint = (float) Math.pow(nDotH, 22.0D) * 0.82F;
-                        float shimmer = 0.72F + 0.28F * Mth.sin(timeSec * 2.1F + wx * 0.95F + wz * 0.85F);
-                        float effectiveLight = Math.max(light.intensity, light.isSun ? 0.50F : 0.22F);
-
-                        specAlpha = (broadPath + sharpGlint) * effectiveLight * distFade * shoreFade * shimmer * (light.isSun ? 1.05F : 0.48F);
-                    }
-
-                    float totalAlpha = Mth.clamp(reflAlpha + specAlpha, 0.0F, 0.88F);
-                    if (Float.compare(totalAlpha, 0.015F) != 1) {
-                        continue;
-                    }
-
-                    float specWeight = Mth.clamp(specAlpha / Math.max(0.001F, totalAlpha), 0.0F, 1.0F);
-                    float r = Mth.lerp(specWeight, skyR, light.r);
-                    float g = Mth.lerp(specWeight, skyG, light.g);
-                    float b = Mth.lerp(specWeight, skyB, light.b);
-
-                    builder.vertex(matrix, wx, y, wz).color(r, g, b, totalAlpha).endVertex();
-                    builder.vertex(matrix, wx, y, wz + 1.0F).color(r, g, b, totalAlpha).endVertex();
-                    builder.vertex(matrix, wx + 1.0F, y, wz + 1.0F).color(r, g, b, totalAlpha).endVertex();
-                    builder.vertex(matrix, wx + 1.0F, y, wz).color(r, g, b, totalAlpha).endVertex();
+                    builder.vertex(matrix, wx, y, wz).color(c[0], c[1], c[2], c[3]).endVertex();
+                    builder.vertex(matrix, wx, y, wz + 1.0F).color(c[4], c[5], c[6], c[7]).endVertex();
+                    builder.vertex(matrix, wx + 1.0F, y, wz + 1.0F).color(c[8], c[9], c[10], c[11]).endVertex();
+                    builder.vertex(matrix, wx + 1.0F, y, wz).color(c[12], c[13], c[14], c[15]).endVertex();
                     hasQuads = true;
                 }
             }

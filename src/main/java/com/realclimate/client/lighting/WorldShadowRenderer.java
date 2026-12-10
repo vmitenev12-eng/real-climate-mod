@@ -18,10 +18,12 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.ShaderInstance;
 import net.minecraft.commands.Commands;
+import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.api.distmarker.Dist;
@@ -36,9 +38,10 @@ import org.joml.Matrix4f;
 import org.joml.Vector3f;
 
 /**
- * Тени всего мира от солнца и луны по направлению, каким их рисует небо. Поле высот из блоков хранится в координатах мира
- * (ShadowField), приёмник тени - сетка поверх земли вокруг камеры, а сама тень считается в шейдере трассировкой луча
- * от точки к светилу по этому полю, через коробки сущностей и через облака. Смещение игрока не меняет тени.
+ * Тени всего мира от солнца и луны по направлению, каким их рисует небо, и от ближайших точечных источников света
+ * (факелы, лава, лампы). Поле высот из блоков хранится в координатах мира (ShadowField), приёмник тени - сетка
+ * поверх земли вокруг камеры, а сама тень считается в шейдере трассировкой луча от точки к светилу:
+ * через поле высот, коробки сущностей и облака. Ванильные круглые тени сущностей отключаются, пока система активна.
  * Команды: /realclimate shadows on|off, /realclimate shadowdebug.
  */
 @Mod.EventBusSubscriber(modid = "real_climate", value = Dist.CLIENT, bus = Mod.EventBusSubscriber.Bus.FORGE)
@@ -48,10 +51,19 @@ public final class WorldShadowRenderer {
     private static final Logger LOGGER = LogManager.getLogger("real_climate");
     private static final int MAX_QUADS = 40000;
     private static final int MAX_BOXES = 24;
+    private static final int MAX_LIGHTS = 4;
     private static final float[] BOXES = new float[MAX_BOXES * 6];
+    private static final float[] LIGHTS = new float[MAX_LIGHTS * 4];
+
+    // кэш ближайших источников света (абсолютные координаты + яркость)
+    private static final double[] LIGHT_POS = new double[MAX_LIGHTS * 4];
+    private static int lightCount;
+    private static long lightScanTick = -1000L;
+    private static Vec3 lightScanPos = Vec3.ZERO;
 
     private static boolean failed;
     private static boolean userOn = true;
+    private static boolean vanillaShadowsWereOn;
     private static String lastError = "нет";
     private static int lastQuads;
     private static int lastBoxes;
@@ -88,13 +100,13 @@ public final class WorldShadowRenderer {
                         }))
                         .then(Commands.literal("off").executes(ctx -> {
                             userOn = false;
-                            say("Тени мира: ВЫКЛ (включается старый расчёт теней)");
+                            say("Тени мира: ВЫКЛ");
                             return 1;
                         })))
                 .then(Commands.literal("shadowdebug").executes(ctx -> {
                     say(String.format(java.util.Locale.ROOT,
-                            "Тени: активны=%b сбой=%b ошибка=%s шейдер=%b | кадров=%d квадов=%d сущностей=%d снято чанков=%d | свет: %s сила=%.2f высота источника=%.2f",
-                            isActive(), failed, lastError, shader != null, frames, lastQuads, lastBoxes,
+                            "Тени: активны=%b сбой=%b ошибка=%s шейдер=%b | кадров=%d квадов=%d сущностей=%d источников света=%d снято чанков=%d | свет: %s сила=%.2f высота источника=%.2f",
+                            isActive(), failed, lastError, shader != null, frames, lastQuads, lastBoxes, lightCount,
                             ShadowField.sampledChunks(), lastIsSun ? "солнце" : "луна", lastIntensity, lastLightY));
                     return 1;
                 })));
@@ -114,18 +126,34 @@ public final class WorldShadowRenderer {
         }
     }
 
+    /** Ванильные круглые тени под сущностями мешают нашим: выключаем, пока наша система работает, и возвращаем потом. */
+    private static void syncVanillaShadows(Minecraft mc, boolean active) {
+        try {
+            if (active) {
+                if (mc.options.entityShadows().get()) {
+                    mc.options.entityShadows().set(false);
+                    vanillaShadowsWereOn = true;
+                }
+            } else if (vanillaShadowsWereOn) {
+                mc.options.entityShadows().set(true);
+                vanillaShadowsWereOn = false;
+            }
+        } catch (Throwable ignored) {
+            // не критично
+        }
+    }
+
     @SubscribeEvent
     public static void onStage(RenderLevelStageEvent e) {
         if (e.getStage() != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS) {
             return;
         }
-        if (!isActive()) {
-            return;
-        }
-        if (ModList.get().isLoaded("oculus") || ModList.get().isLoaded("iris")) {
-            return;
-        }
         Minecraft mc = Minecraft.getInstance();
+        boolean shaderPackLoaded = ModList.get().isLoaded("oculus") || ModList.get().isLoaded("iris");
+        syncVanillaShadows(mc, isActive() && !shaderPackLoaded);
+        if (!isActive() || shaderPackLoaded) {
+            return;
+        }
         ClientLevel lv = mc.level;
         if (lv == null || mc.player == null || lv.dimension() != Level.OVERWORLD) {
             return;
@@ -191,6 +219,59 @@ public final class WorldShadowRenderer {
         return n;
     }
 
+    /** Ищем блоки, которые светятся (факелы, лава, лампы, костры), и берём ближайшие с минимальным расстоянием друг от друга. */
+    private static void scanLights(ClientLevel lv, Vec3 cp) {
+        List<double[]> found = new ArrayList<>();
+        int cx = (int) Math.floor(cp.x);
+        int cy = (int) Math.floor(cp.y);
+        int cz = (int) Math.floor(cp.z);
+        BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
+        outer:
+        for (int dx = -20; dx <= 20; dx++) {
+            for (int dz = -20; dz <= 20; dz++) {
+                for (int dy = -8; dy <= 14; dy++) {
+                    mp.set(cx + dx, cy + dy, cz + dz);
+                    BlockState st = lv.getBlockState(mp);
+                    int em = st.getLightEmission();
+                    if (em < 7) {
+                        continue;
+                    }
+                    found.add(new double[] {cx + dx + 0.5D, cy + dy + 0.5D, cz + dz + 0.5D, em / 15.0D});
+                    if (found.size() >= 600) {
+                        break outer;
+                    }
+                }
+            }
+        }
+        found.sort((a, b) -> {
+            double da = (a[0] - cp.x) * (a[0] - cp.x) + (a[1] - cp.y) * (a[1] - cp.y) + (a[2] - cp.z) * (a[2] - cp.z);
+            double db = (b[0] - cp.x) * (b[0] - cp.x) + (b[1] - cp.y) * (b[1] - cp.y) + (b[2] - cp.z) * (b[2] - cp.z);
+            return Double.compare(da, db);
+        });
+        int n = 0;
+        for (double[] f : found) {
+            if (n >= MAX_LIGHTS) {
+                break;
+            }
+            boolean tooClose = false;
+            for (int i = 0; i < n; i++) {
+                double dx = f[0] - LIGHT_POS[i * 4];
+                double dy = f[1] - LIGHT_POS[i * 4 + 1];
+                double dz = f[2] - LIGHT_POS[i * 4 + 2];
+                if (dx * dx + dy * dy + dz * dz < 9.0D) {
+                    tooClose = true;
+                    break;
+                }
+            }
+            if (tooClose) {
+                continue;
+            }
+            System.arraycopy(f, 0, LIGHT_POS, n * 4, 4);
+            n++;
+        }
+        lightCount = n;
+    }
+
     private static void render(RenderLevelStageEvent e, Minecraft mc, ClientLevel lv) {
         float pt = e.getPartialTick();
         Vec3 cp = e.getCamera().getPosition();
@@ -198,27 +279,37 @@ public final class WorldShadowRenderer {
         int viewChunks = Math.max(4, Math.min(10, mc.options.getEffectiveRenderDistance()));
         ShadowField.update(lv, cp.x, cp.z, lv.getGameTime(), viewChunks, 4);
 
-        if (!SkyCapture.ready() || !CloudRenderer.shadowDataReady()) {
-            return;
+        long gt = lv.getGameTime();
+        if (gt - lightScanTick >= 10L || gt < lightScanTick || cp.distanceToSqr(lightScanPos) > 25.0D) {
+            lightScanTick = gt;
+            lightScanPos = cp;
+            scanLights(lv, cp);
         }
 
-        // --- свет: солнце или луна по направлению, каким их рисует небо
-        Vector3f sd = SkyCapture.sunDir();
-        Vector3f md = SkyCapture.moonDir();
-        float rain = lv.getRainLevel(pt);
-        float thunder = lv.getThunderLevel(pt);
-        double weather = clamp(1.0D - 0.72D * rain - 0.25D * thunder, 0.10D, 1.0D);
-        double sunI = smoothstep(-0.02D, 0.14D, sd.y) * weather;
-        double ph = MoonService.phase(System.currentTimeMillis());
-        double moonLit = (1.0D - Math.cos(2.0D * Math.PI * ph)) * 0.5D;
-        double moonI = smoothstep(0.02D, 0.25D, md.y) * (0.10D + 0.55D * moonLit) * 0.55D * weather;
-        boolean useSun = sunI >= moonI;
-        Vector3f light = useSun ? sd : md;
-        double intensity = Math.max(sunI, moonI);
+        // --- небесный свет: солнце или луна по направлению, каким их рисует небо
+        boolean sky = SkyCapture.ready() && CloudRenderer.shadowDataReady();
+        Vector3f light = new Vector3f(0.0F, 1.0F, 0.0F);
+        double intensity = 0.0D;
+        boolean useSun = true;
+        if (sky) {
+            Vector3f sd = SkyCapture.sunDir();
+            Vector3f md = SkyCapture.moonDir();
+            float rain = lv.getRainLevel(pt);
+            float thunder = lv.getThunderLevel(pt);
+            double weather = clamp(1.0D - 0.72D * rain - 0.25D * thunder, 0.10D, 1.0D);
+            double sunI = smoothstep(-0.02D, 0.14D, sd.y) * weather;
+            double ph = MoonService.phase(System.currentTimeMillis());
+            double moonLit = (1.0D - Math.cos(2.0D * Math.PI * ph)) * 0.5D;
+            double moonI = smoothstep(0.02D, 0.25D, md.y) * (0.10D + 0.55D * moonLit) * 0.55D * weather;
+            useSun = sunI >= moonI;
+            light = new Vector3f(useSun ? sd : md);
+            intensity = Math.max(sunI, moonI);
+        }
         lastIntensity = intensity;
         lastIsSun = useSun;
         lastLightY = light.y;
-        if (intensity < 0.03D || light.y < 0.02F) {
+        boolean celestial = sky && intensity >= 0.03D && light.y >= 0.02F;
+        if (!celestial && lightCount == 0) {
             return;
         }
 
@@ -237,15 +328,32 @@ public final class WorldShadowRenderer {
         lastBoxes = nBoxes;
         set4("uCamMod", mx, cp.y, mz, radius);
         set4("uCamAbs", cp.x, cp.y, cp.z, 0.0D);
-        set4("uLight", light.x, light.y, light.z, intensity);
+        set4("uLight", celestial ? light.x : 0.0D, celestial ? light.y : 1.0D, celestial ? light.z : 0.0D, celestial ? intensity : 0.0D);
         set4("uShadow", useSun ? 0.62D : 0.40D, 80.0D, 36.0D, nBoxes);
         Uniform ub = shader.getUniform("uBoxes");
         if (ub != null) {
             ub.set(BOXES);
         }
-        double[] cl = CloudRenderer.shadowParams();
+        for (int i = 0; i < MAX_LIGHTS; i++) {
+            if (i < lightCount) {
+                LIGHTS[i * 4] = (float) (LIGHT_POS[i * 4] - cp.x);
+                LIGHTS[i * 4 + 1] = (float) (LIGHT_POS[i * 4 + 1] - cp.y);
+                LIGHTS[i * 4 + 2] = (float) (LIGHT_POS[i * 4 + 2] - cp.z);
+                LIGHTS[i * 4 + 3] = (float) LIGHT_POS[i * 4 + 3];
+            } else {
+                LIGHTS[i * 4] = 0.0F;
+                LIGHTS[i * 4 + 1] = 0.0F;
+                LIGHTS[i * 4 + 2] = 0.0F;
+                LIGHTS[i * 4 + 3] = 0.0F;
+            }
+        }
+        Uniform ul = shader.getUniform("uLights");
+        if (ul != null) {
+            ul.set(LIGHTS);
+        }
+        double[] cl = sky ? CloudRenderer.shadowParams() : new double[8];
         set4("uCloud", cl[0], cl[1], 0.0D, 0.0D);
-        set4("uCloud2", 0.0D, 0.0D, 0.0D, cl[7]);
+        set4("uCloud2", lightCount, 0.0D, 0.0D, cl[7]);
         set4("uWind", cl[5], cl[6], 0.0D, 0.0D);
         set4("uLayer", cl[2], cl[3], 0.0D, cl[4]);
         shader.setSampler("HeightMap", ShadowField.textureId());

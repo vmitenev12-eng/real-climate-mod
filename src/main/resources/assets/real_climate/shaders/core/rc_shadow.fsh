@@ -3,7 +3,12 @@
 in vec3 vView;
 
 uniform sampler2D HeightMap;   // RGBA8: R,G - верхняя граница препятствия (16 бит), B - толщина, A - непрозрачность
+uniform sampler2D VoxelMap;    // локальная сетка 48x32x48: тексел (x + 48*z, y), R - непрозрачность
+uniform sampler2D DepthMap;    // буфер глубины кадра (режим «по буферу глубины»)
 uniform mat4 InvViewMat;
+uniform mat4 InvProjMat;
+uniform vec4 uScreen;   // x > 0.5 - режим по буферу глубины, yz - размер экрана
+uniform vec4 uVoxOrg;   // xyz - начало сетки относительно камеры, w > 0.5 - сетка готова
 uniform vec4 uCamMod;   // x,z - позиция камеры по модулю 512, y - высота, w - радиус действия
 uniform vec4 uCamAbs;   // абсолютная позиция камеры (для облаков)
 uniform vec4 uLight;    // xyz - направление на солнце/луну, w - её сила 0..1 (0 - нет небесного света)
@@ -11,11 +16,14 @@ uniform vec4 uShadow;   // x - макс. тёмность тени, y - макс
 uniform vec4 uCloud;    // x - покрытие облаков, y - плотность
 uniform vec4 uCloud2;   // x - число точечных источников света, w - время
 uniform vec4 uWind;     // xy - смещение облаков
-uniform vec4 uLayer;    // x - основание облаков, y - толщина, w - коэффициент ослабления
+uniform vec4 uLayer;    // x - основание облаков, y - толщина, z - сила тени от неба (0 глубоко под землёй), w - ослабление облаков
 uniform float uBoxes[144];  // до 24 сущностей: min.xyz, max.xyz относительно камеры
 uniform float uLights[16];  // до 4 точечных источников: xyz относительно камеры, w - яркость 0..1
 
 out vec4 fragColor;
+
+const vec3 VDIM = vec3(48.0, 32.0, 48.0);
+const vec2 VATLAS = vec2(2304.0, 32.0);
 
 float hash13(vec3 p3) {
     p3 = fract(p3 * 0.1031);
@@ -86,19 +94,6 @@ vec2 columnTopBot(vec4 s) {
     return vec2(top, top - thick);
 }
 
-// Луч от ro по направлению rd проходит через коробку [bmin, bmax] раньше, чем через tmax?
-float rayBox(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax, float tmax) {
-    vec3 inv = vec3(1.0) / rd;
-    vec3 t0 = (bmin - ro) * inv;
-    vec3 t1 = (bmax - ro) * inv;
-    vec3 tmn = min(t0, t1);
-    vec3 tmx = max(t0, t1);
-    float tn = max(max(tmn.x, tmn.y), tmn.z);
-    float tf = min(min(tmx.x, tmx.y), tmx.z);
-    float tn0 = max(tn, 0.0);
-    return (tf > tn0 && tn0 < tmax) ? 1.0 : 0.0;
-}
-
 vec3 safeDir(vec3 d) {
     if (abs(d.x) < 1.0e-4) {
         d.x = 1.0e-4;
@@ -112,8 +107,98 @@ vec3 safeDir(vec3 d) {
     return d;
 }
 
+// Луч от ro по направлению rd проходит через коробку [bmin, bmax] раньше, чем через tmax?
+float rayBox(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax, float tmax) {
+    vec3 inv = vec3(1.0) / rd;
+    vec3 t0 = (bmin - ro) * inv;
+    vec3 t1 = (bmax - ro) * inv;
+    vec3 tmn = min(t0, t1);
+    vec3 tmx = max(t0, t1);
+    float tn = max(max(tmn.x, tmn.y), tmn.z);
+    float tf = min(min(tmx.x, tmx.y), tmx.z);
+    float tn0 = max(tn, 0.0);
+    return (tf > tn0 && tn0 < tmax) ? 1.0 : 0.0;
+}
+
+// ---------- трёхмерная сетка вокселей ----------
+
+bool inVox(vec3 g) {
+    return uVoxOrg.w > 0.5 && g.x > 0.0 && g.y > 0.0 && g.z > 0.0 && g.x < VDIM.x && g.y < VDIM.y && g.z < VDIM.z;
+}
+
+float voxFetch(ivec3 c) {
+    vec2 uv = (vec2(float(c.x + 48 * c.z), float(c.y)) + 0.5) / VATLAS;
+    return texture(VoxelMap, uv).r;
+}
+
+// Расстояние до выхода луча из сетки (g - точка в координатах сетки)
+float voxExit(vec3 g, vec3 rd) {
+    vec3 tb = mix((vec3(0.0) - g) / rd, (VDIM - g) / rd, step(0.0, rd));
+    return max(0.0, min(tb.x, min(tb.y, tb.z)));
+}
+
+// Честный луч по блокам (DDA): накапливаем поглощение проходимых блоков (листва, стекло, плиты)
+float traceVox(vec3 ro, vec3 rd, float tmax) {
+    vec3 g = ro - uVoxOrg.xyz;
+    vec3 inv = vec3(1.0) / rd;
+    ivec3 c = ivec3(floor(g));
+    ivec3 stp = ivec3(sign(rd));
+    vec3 tDelta = abs(inv);
+    vec3 tMx = (vec3(c) + step(0.0, rd) - g) * inv;
+    float trans = 1.0;
+    for (int i = 0; i < 64; i++) {
+        if (c.x < 0 || c.y < 0 || c.z < 0 || c.x >= 48 || c.y >= 32 || c.z >= 48) {
+            break;
+        }
+        float tn = min(tMx.x, min(tMx.y, tMx.z));
+        if (i > 0) {
+            trans *= 1.0 - voxFetch(c);
+        }
+        if (trans < 0.03 || tn > tmax) {
+            break;
+        }
+        if (tMx.x <= tn) {
+            c.x += stp.x;
+            tMx.x += tDelta.x;
+        } else if (tMx.y <= tn) {
+            c.y += stp.y;
+            tMx.y += tDelta.y;
+        } else {
+            c.z += stp.z;
+            tMx.z += tDelta.z;
+        }
+    }
+    return 1.0 - trans;
+}
+
 void main() {
-    vec3 rel = (InvViewMat * vec4(vView, 0.0)).xyz;
+    // ---------- позиция точки относительно камеры и нормаль ----------
+    bool scr = uScreen.x > 0.5;
+    vec3 rel;
+    vec3 nrm = vec3(0.0, 1.0, 0.0);
+    float dp = 0.0;
+    if (scr) {
+        vec2 uv = gl_FragCoord.xy / uScreen.yz;
+        dp = texture(DepthMap, uv).r;
+        vec4 ndc = vec4(uv * 2.0 - 1.0, dp * 2.0 - 1.0, 1.0);
+        vec4 vp = InvProjMat * ndc;
+        vp /= vp.w;
+        rel = (InvViewMat * vec4(vp.xyz, 0.0)).xyz;
+        vec3 n = cross(dFdx(rel), dFdy(rel));
+        if (dot(n, n) > 1.0e-12) {
+            n = normalize(n);
+            if (dot(n, rel) > 0.0) {
+                n = -n;
+            }
+            nrm = n;
+        }
+        if (dp >= 0.99999) {
+            discard;
+        }
+    } else {
+        rel = (InvViewMat * vec4(vView, 0.0)).xyz;
+    }
+
     float dist = length(rel);
     float fade = 1.0 - smoothstep(uCamMod.w * 0.65, uCamMod.w, dist);
     int nl = int(uCloud2.x + 0.5);
@@ -122,7 +207,10 @@ void main() {
         discard;
     }
     vec3 L = normalize(uLight.xyz);
-    vec3 p = vec3(uCamMod.x + rel.x, uCamMod.y + rel.y, uCamMod.z + rel.z);
+    vec3 p = vec3(uCamMod.x + rel.x, uCamMod.y + rel.y, uCamMod.z + rel.z) + nrm * 0.04;
+    vec3 start = rel + nrm * 0.08 + vec3(0.0, 0.06, 0.0);   // начало лучей (относительно камеры)
+    vec3 gStart = start - uVoxOrg.xyz;
+    bool recvIn = inVox(gStart);
     int nb = int(uShadow.w);
     vec3 roBox = rel + vec3(0.0, 0.06, 0.0);
 
@@ -138,8 +226,28 @@ void main() {
         float ang = ign * 6.2831853;
         float rad = sqrt(ign2) * 0.050;
         vec3 Lj = normalize(L + (T * cos(ang) + B * sin(ang)) * rad);
+        vec3 rdj = safeDir(Lj);
 
+        // стены и косые поверхности, отвёрнутые от солнца (только в режиме по буферу глубины)
+        if (scr) {
+            shadow = max(shadow, smoothstep(0.08, -0.10, dot(nrm, L)) * 0.8);
+        }
+
+        // пещеры и помещения: если над точкой сплошная толща, считаем луч по блокам, а не по верху столбца
         float t = 0.7;
+        vec4 s0 = hfetch(p.xz);
+        bool covered = false;
+        if (s0.a > 0.0) {
+            vec2 tb0 = columnTopBot(s0);
+            covered = tb0.x > p.y + 2.5 && tb0.y < p.y;
+        }
+        if (covered && recvIn) {
+            float te = voxExit(gStart, rdj);
+            shadow = max(shadow, traceVox(start, rdj, te));
+            t = te + 0.4;
+        }
+
+        // рельеф, деревья, постройки (поле высот)
         int steps = int(uShadow.z);
         for (int i = 0; i < 48; i++) {
             if (i >= steps || t > uShadow.y || shadow > 0.97) {
@@ -158,8 +266,8 @@ void main() {
             t = t * 1.06 + 0.5;
         }
 
+        // сущности (мобы, игрок, транспорт из любых модов)
         if (nb > 0 && shadow < 0.97) {
-            vec3 rd = safeDir(Lj);
             float es = 0.0;
             for (int i = 0; i < 24; i++) {
                 if (i >= nb) {
@@ -168,13 +276,14 @@ void main() {
                 int o = i * 6;
                 vec3 bmin = vec3(uBoxes[o], uBoxes[o + 1], uBoxes[o + 2]);
                 vec3 bmax = vec3(uBoxes[o + 3], uBoxes[o + 4], uBoxes[o + 5]);
-                float core = rayBox(roBox, rd, bmin, bmax, 1000.0);
-                float soft = rayBox(roBox, rd, bmin - vec3(0.30), bmax + vec3(0.30), 1000.0);
+                float core = rayBox(roBox, rdj, bmin, bmax, 1000.0);
+                float soft = rayBox(roBox, rdj, bmin - vec3(0.30), bmax + vec3(0.30), 1000.0);
                 es = max(es, max(core * 0.85, soft * 0.45));
             }
             shadow = max(shadow, es);
         }
 
+        // тень облаков
         if (uCloud.x > 0.02 && L.y > 0.04) {
             vec3 pa = uCamAbs.xyz + rel;
             float c0 = (uLayer.x - pa.y) / L.y;
@@ -192,7 +301,7 @@ void main() {
         }
     }
 
-    // точечные источники света (факелы, лава, лампы)
+    // ---------- точечные источники света (факелы, лава, лампы): честный луч по блокам от точки до источника ----------
     float tsum = 0.0;
     float tocc = 0.0;
     float torchSh = 0.0;
@@ -213,20 +322,11 @@ void main() {
             float att = pow(1.0 - dl / range, 1.5) * em;
             vec3 dn = d / dl;
             float occ = 0.0;
-            float tt = 0.7;
-            for (int k = 0; k < 10; k++) {
-                if (tt > dl - 0.7 || occ > 0.97) {
-                    break;
-                }
-                vec3 q = p + dn * tt;
-                q.y += 0.25;
-                vec4 s = hfetch(q.xz);
-                if (s.a > 0.0) {
-                    vec2 tb = columnTopBot(s);
-                    float ins = smoothstep(-0.05, 0.40, tb.x - q.y) * smoothstep(tb.y - 0.15, tb.y + 0.40, q.y);
-                    occ = max(occ, s.a * ins);
-                }
-                tt = tt * 1.18 + 0.45;
+            if (recvIn && inVox(lp - uVoxOrg.xyz)) {
+                occ = traceVox(start, safeDir(dn), dl - 0.6);
+            }
+            if (scr) {
+                occ = max(occ, smoothstep(0.08, -0.10, dot(nrm, dn)) * 0.6);
             }
             if (nbt > 0 && occ < 0.97) {
                 vec3 rd = safeDir(dn);
@@ -250,7 +350,7 @@ void main() {
 
     // та часть света от факела, которая доходит до точки: там тень от неба/облаков не должна гасить свет факела
     float tlit = clamp((tsum - tocc) * 1.4, 0.0, 1.0);
-    float aSun = sunOn ? max(shadow, cloudSh * 0.85) * uShadow.x * uLight.w : 0.0;
+    float aSun = sunOn ? max(shadow, cloudSh * 0.85) * uShadow.x * uLight.w * uLayer.z : 0.0;
     aSun *= (1.0 - 0.85 * tlit);
     float aTorch = torchSh * 0.75 * (1.0 - clamp(uLight.w * 1.1, 0.0, 0.8));
     float a = max(aSun, aTorch) * fade;

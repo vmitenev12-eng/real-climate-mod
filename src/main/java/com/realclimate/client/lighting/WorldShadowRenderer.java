@@ -1,5 +1,6 @@
 package com.realclimate.client.lighting;
 
+import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.shaders.Uniform;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -23,6 +24,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
@@ -38,11 +40,11 @@ import org.joml.Matrix4f;
 import org.joml.Vector3f;
 
 /**
- * Тени всего мира от солнца и луны по направлению, каким их рисует небо, и от ближайших точечных источников света
- * (факелы, лава, лампы). Поле высот из блоков хранится в координатах мира (ShadowField), приёмник тени - сетка
- * поверх земли вокруг камеры, а сама тень считается в шейдере трассировкой луча от точки к светилу:
- * через поле высот, коробки сущностей и облака. Ванильные круглые тени сущностей отключаются, пока система активна.
- * Команды: /realclimate shadows on|off, /realclimate shadowdebug.
+ * Тени всего мира от солнца/луны и от ближайших точечных источников света (факелы, лава, лампы). Три источника данных:
+ * поле высот мира (ShadowField, дальние тени), локальная 3D-сетка блоков (VoxelGrid, пещеры, помещения, факелы) и
+ * коробки сущностей. Два режима «приёмника»: mesh (сетка над землёй, проверенный) и depth (по буферу глубины кадра:
+ * тени ложатся на стены, склоны, транспорт и мобов, без «плавающих» плоскостей).
+ * Команды: /realclimate shadows on|off|mesh|depth, /realclimate shadowdebug.
  */
 @Mod.EventBusSubscriber(modid = "real_climate", value = Dist.CLIENT, bus = Mod.EventBusSubscriber.Bus.FORGE)
 public final class WorldShadowRenderer {
@@ -55,7 +57,6 @@ public final class WorldShadowRenderer {
     private static final float[] BOXES = new float[MAX_BOXES * 6];
     private static final float[] LIGHTS = new float[MAX_LIGHTS * 4];
 
-    // кэш ближайших источников света (абсолютные координаты + яркость)
     private static final double[] LIGHT_POS = new double[MAX_LIGHTS * 4];
     private static int lightCount;
     private static long lightScanTick = -1000L;
@@ -63,6 +64,7 @@ public final class WorldShadowRenderer {
 
     private static boolean failed;
     private static boolean userOn = true;
+    private static boolean depthMode;
     private static boolean vanillaShadowsWereOn;
     private static String lastError = "нет";
     private static int lastQuads;
@@ -102,12 +104,25 @@ public final class WorldShadowRenderer {
                             userOn = false;
                             say("Тени мира: ВЫКЛ");
                             return 1;
+                        }))
+                        .then(Commands.literal("mesh").executes(ctx -> {
+                            depthMode = false;
+                            failed = false;
+                            say("Тени: режим «mesh» (сетка над землёй)");
+                            return 1;
+                        }))
+                        .then(Commands.literal("depth").executes(ctx -> {
+                            depthMode = true;
+                            failed = false;
+                            say("Тени: режим «depth» (по буферу глубины). Если экран потемнел или поломался: /realclimate shadows mesh");
+                            return 1;
                         })))
                 .then(Commands.literal("shadowdebug").executes(ctx -> {
                     say(String.format(java.util.Locale.ROOT,
-                            "Тени: активны=%b сбой=%b ошибка=%s шейдер=%b | кадров=%d квадов=%d сущностей=%d источников света=%d снято чанков=%d | свет: %s сила=%.2f высота источника=%.2f",
-                            isActive(), failed, lastError, shader != null, frames, lastQuads, lastBoxes, lightCount,
-                            ShadowField.sampledChunks(), lastIsSun ? "солнце" : "луна", lastIntensity, lastLightY));
+                            "Тени: активны=%b режим=%s сбой=%b ошибка=%s шейдер=%b | кадров=%d квадов=%d сущностей=%d источников света=%d сетка блоков=%b снято чанков=%d | свет: %s сила=%.2f высота источника=%.2f",
+                            isActive(), depthMode ? "depth" : "mesh", failed, lastError, shader != null, frames, lastQuads,
+                            lastBoxes, lightCount, VoxelGrid.ready(), ShadowField.sampledChunks(),
+                            lastIsSun ? "солнце" : "луна", lastIntensity, lastLightY));
                     return 1;
                 })));
     }
@@ -170,6 +185,7 @@ public final class WorldShadowRenderer {
 
     private static void restore() {
         try {
+            RenderSystem.enableDepthTest();
             RenderSystem.enableCull();
             RenderSystem.depthMask(true);
             RenderSystem.disableBlend();
@@ -280,6 +296,7 @@ public final class WorldShadowRenderer {
         ShadowField.update(lv, cp.x, cp.z, lv.getGameTime(), viewChunks, 4);
 
         long gt = lv.getGameTime();
+        VoxelGrid.update(lv, cp.x, cp.y, cp.z, gt);
         if (gt - lightScanTick >= 10L || gt < lightScanTick || cp.distanceToSqr(lightScanPos) > 25.0D) {
             lightScanTick = gt;
             lightScanPos = cp;
@@ -351,43 +368,73 @@ public final class WorldShadowRenderer {
         if (ul != null) {
             ul.set(LIGHTS);
         }
+
+        // глубоко под землёй (пещера) тень от неба не добавляет тёмноты поверх родного освещения
+        int skyAtCam = lv.getBrightness(LightLayer.SKY, BlockPos.containing(cp));
+        double skyK = 0.30D + 0.70D * smoothstep(2.0D, 10.0D, skyAtCam);
+
         double[] cl = sky ? CloudRenderer.shadowParams() : new double[8];
         set4("uCloud", cl[0], cl[1], 0.0D, 0.0D);
         set4("uCloud2", lightCount, 0.0D, 0.0D, cl[7]);
         set4("uWind", cl[5], cl[6], 0.0D, 0.0D);
-        set4("uLayer", cl[2], cl[3], 0.0D, cl[4]);
+        set4("uLayer", cl[2], cl[3], skyK, cl[4]);
+        if (VoxelGrid.ready()) {
+            set4("uVoxOrg", VoxelGrid.originX() - cp.x, VoxelGrid.originY() - cp.y, VoxelGrid.originZ() - cp.z, 1.0D);
+        } else {
+            set4("uVoxOrg", 0.0D, 0.0D, 0.0D, 0.0D);
+        }
         shader.setSampler("HeightMap", ShadowField.textureId());
+        shader.setSampler("VoxelMap", VoxelGrid.textureId());
 
-        // --- сетка-приёмник над поверхностью земли (по одной клетке на столбец)
         Tesselator tess = Tesselator.getInstance();
         BufferBuilder bb = tess.getBuilder();
         bb.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION);
-        Vector3f tmp = new Vector3f();
-        int ix0 = (int) Math.floor(cp.x);
-        int iz0 = (int) Math.floor(cp.z);
-        int r2 = radius * radius;
         int quads = 0;
-        for (int dz = -radius; dz <= radius && quads < MAX_QUADS; dz++) {
-            for (int dx = -radius; dx <= radius; dx++) {
-                int d2 = dx * dx + dz * dz;
-                if (d2 > r2) {
-                    continue;
+
+        if (depthMode) {
+            // --- режим по буферу глубины: один полноэкранный прямоугольник
+            RenderTarget rt = mc.getMainRenderTarget();
+            Uniform uip = shader.getUniform("InvProjMat");
+            if (uip != null) {
+                uip.set(new Matrix4f(e.getProjectionMatrix()).invert());
+            }
+            set4("uScreen", 1.0D, rt.width, rt.height, 0.0D);
+            shader.setSampler("DepthMap", rt.getDepthTextureId());
+            bb.vertex(-1.0D, -1.0D, 0.0D).endVertex();
+            bb.vertex(1.0D, -1.0D, 0.0D).endVertex();
+            bb.vertex(1.0D, 1.0D, 0.0D).endVertex();
+            bb.vertex(-1.0D, 1.0D, 0.0D).endVertex();
+            quads = 1;
+        } else {
+            // --- сетка-приёмник над поверхностью земли (по одной клетке на столбец)
+            set4("uScreen", 0.0D, 1.0D, 1.0D, 0.0D);
+            shader.setSampler("DepthMap", ShadowField.textureId());
+            Vector3f tmp = new Vector3f();
+            int ix0 = (int) Math.floor(cp.x);
+            int iz0 = (int) Math.floor(cp.z);
+            int r2 = radius * radius;
+            for (int dz = -radius; dz <= radius && quads < MAX_QUADS; dz++) {
+                for (int dx = -radius; dx <= radius; dx++) {
+                    int d2 = dx * dx + dz * dz;
+                    if (d2 > r2) {
+                        continue;
+                    }
+                    int wx = ix0 + dx;
+                    int wz = iz0 + dz;
+                    float g = ShadowField.ground(wx, wz);
+                    if (Float.isNaN(g)) {
+                        continue;
+                    }
+                    double dist = Math.sqrt(d2);
+                    float y = (float) (g + 0.02D + 0.0007D * dist - cp.y);
+                    float x0 = (float) (wx - cp.x);
+                    float z0 = (float) (wz - cp.z);
+                    put(bb, pose, tmp, x0, y, z0);
+                    put(bb, pose, tmp, x0 + 1.0F, y, z0);
+                    put(bb, pose, tmp, x0 + 1.0F, y, z0 + 1.0F);
+                    put(bb, pose, tmp, x0, y, z0 + 1.0F);
+                    quads++;
                 }
-                int wx = ix0 + dx;
-                int wz = iz0 + dz;
-                float g = ShadowField.ground(wx, wz);
-                if (Float.isNaN(g)) {
-                    continue;
-                }
-                double dist = Math.sqrt(d2);
-                float y = (float) (g + 0.02D + 0.0007D * dist - cp.y);
-                float x0 = (float) (wx - cp.x);
-                float z0 = (float) (wz - cp.z);
-                put(bb, pose, tmp, x0, y, z0);
-                put(bb, pose, tmp, x0 + 1.0F, y, z0);
-                put(bb, pose, tmp, x0 + 1.0F, y, z0 + 1.0F);
-                put(bb, pose, tmp, x0, y, z0 + 1.0F);
-                quads++;
             }
         }
         lastQuads = quads;
@@ -398,7 +445,11 @@ public final class WorldShadowRenderer {
         }
 
         RenderSystem.setShader(() -> shader);
-        RenderSystem.enableDepthTest();
+        if (depthMode) {
+            RenderSystem.disableDepthTest();
+        } else {
+            RenderSystem.enableDepthTest();
+        }
         RenderSystem.depthMask(false);
         RenderSystem.disableCull();
         RenderSystem.enableBlend();

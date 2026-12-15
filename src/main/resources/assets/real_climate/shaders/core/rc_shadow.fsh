@@ -13,7 +13,7 @@ uniform vec4 uCamMod;   // x,z - позиция камеры по модулю 5
 uniform vec4 uCamAbs;   // абсолютная позиция камеры (для облаков)
 uniform vec4 uLight;    // xyz - направление на солнце/луну, w - её сила 0..1 (0 - нет небесного света)
 uniform vec4 uShadow;   // x - макс. тёмность тени, y - макс. длина луча, z - число шагов, w - число сущностей
-uniform vec4 uCloud;    // x - покрытие облаков, y - плотность
+uniform vec4 uCloud;    // x - покрытие облаков (0..1, до 2 - сплошная облачность), y - плотность
 uniform vec4 uCloud2;   // x - число точечных источников света, w - время
 uniform vec4 uWind;     // xy - смещение облаков
 uniform vec4 uLayer;    // x - основание облаков, y - толщина, z - сила тени от неба (0 глубоко под землёй), w - ослабление облаков
@@ -66,7 +66,7 @@ float cloudDensity(vec3 p) {
     vec3 q = p;
     q.xz -= uWind.xy;
     float b = fbm(vec3(q.x * 0.0040, 5.3, q.z * 0.0040), 3);
-    float th = mix(0.70, 0.46, uCloud.x);
+    float th = uCloud.x <= 1.0 ? mix(0.70, 0.46, uCloud.x) : mix(0.46, 0.06, min(uCloud.x - 1.0, 1.0));
     float m = clamp((b - th) / 0.20, 0.0, 1.0);
     if (m <= 0.0) {
         return 0.0;
@@ -228,12 +228,10 @@ void main() {
         vec3 Lj = normalize(L + (T * cos(ang) + B * sin(ang)) * rad);
         vec3 rdj = safeDir(Lj);
 
-        // стены и косые поверхности, отвёрнутые от солнца (только в режиме по буферу глубины)
         if (scr) {
             shadow = max(shadow, smoothstep(0.08, -0.10, dot(nrm, L)) * 0.8);
         }
 
-        // пещеры и помещения: если над точкой сплошная толща, считаем луч по блокам, а не по верху столбца
         float t = 0.7;
         vec4 s0 = hfetch(p.xz);
         bool covered = false;
@@ -247,7 +245,6 @@ void main() {
             t = te + 0.4;
         }
 
-        // рельеф, деревья, постройки (поле высот)
         int steps = int(uShadow.z);
         for (int i = 0; i < 48; i++) {
             if (i >= steps || t > uShadow.y || shadow > 0.97) {
@@ -266,7 +263,6 @@ void main() {
             t = t * 1.06 + 0.5;
         }
 
-        // сущности (мобы, игрок, транспорт из любых модов)
         if (nb > 0 && shadow < 0.97) {
             float es = 0.0;
             for (int i = 0; i < 24; i++) {
@@ -283,7 +279,6 @@ void main() {
             shadow = max(shadow, es);
         }
 
-        // тень облаков
         if (uCloud.x > 0.02 && L.y > 0.04) {
             vec3 pa = uCamAbs.xyz + rel;
             float c0 = (uLayer.x - pa.y) / L.y;
@@ -301,7 +296,6 @@ void main() {
         }
     }
 
-    // ---------- точечные источники света (факелы, лава, лампы): честный луч по блокам от точки до источника ----------
     float tsum = 0.0;
     float tocc = 0.0;
     float torchSh = 0.0;
@@ -348,9 +342,9 @@ void main() {
         }
     }
 
-    // та часть света от факела, которая доходит до точки: там тень от неба/облаков не должна гасить свет факела
     float tlit = clamp((tsum - tocc) * 1.4, 0.0, 1.0);
-    float aSun = sunOn ? max(shadow, cloudSh * 0.85) * uShadow.x * uLight.w * uLayer.z : 0.0;
+    // тени от неба чуть усилены (x1.2)
+    float aSun = sunOn ? min(max(shadow, cloudSh * 0.85) * uShadow.x * 1.2, 0.85) * uLight.w * uLayer.z : 0.0;
     aSun *= (1.0 - 0.85 * tlit);
     float aTorch = torchSh * 0.75 * (1.0 - clamp(uLight.w * 1.1, 0.0, 0.8));
     float a = max(aSun, aTorch) * fade;

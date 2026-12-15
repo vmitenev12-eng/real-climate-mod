@@ -5,7 +5,7 @@ in vec3 vView;
 uniform mat4 InvViewMat;
 uniform vec4 uSun;     // xyz - направление на солнце, w - яркость
 uniform vec4 uMoon;    // xyz - направление на луну, w - яркость
-uniform vec4 uCloud;   // x - покрытие, y - плотность, z - шаг оболочек (доля дистанции), w - шаг оболочек (блоки)
+uniform vec4 uCloud;   // x - покрытие (0..1 обычное, 1..2 - переход к сплошной облачности в дождь), y - плотность, z - шаг оболочек (доля дистанции), w - шаг оболочек (блоки)
 uniform vec4 uCloud2;  // x - грозовая тьма, y - перистые, z - гало, w - время (с)
 uniform vec4 uWind;    // x, y - смещение облаков по x и z (блоки)
 uniform vec4 uQual;    // w - выборок света
@@ -64,7 +64,7 @@ float cloudDensity(vec3 p, float h, int oct, float detailOn) {
     vec3 q = p;
     q.xz -= uWind.xy;
     float b = fbm(vec3(q.x * 0.0040, 5.3, q.z * 0.0040), 3);
-    float th = mix(0.70, 0.46, uCloud.x);
+    float th = uCloud.x <= 1.0 ? mix(0.70, 0.46, uCloud.x) : mix(0.46, 0.06, min(uCloud.x - 1.0, 1.0));
     float m = clamp((b - th) / 0.20, 0.0, 1.0);
     if (m <= 0.0) {
         return 0.0;

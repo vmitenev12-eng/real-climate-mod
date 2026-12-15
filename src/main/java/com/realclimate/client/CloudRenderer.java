@@ -38,6 +38,10 @@ import org.joml.Vector3f;
  * с тестом глубины: рельеф закрывает облака железом, сквозь облака можно пройти. Купол на AFTER_SKY рисует
  * только закатные градиенты, почти прозрачные перистые и гало: солнце, луна и звёзды не перекрываются.
  *
+ * В дождь небо плавно затягивается сплошным слоем облаков (параметр покрытия уходит за 1.0 до 2.0, шейдеры
+ * превращают это в снижение порога шума). Уровень «затянутости» сглаживается по времени, чтобы
+ * кратковременные скачки серверной погоды не давали моргания.
+ *
  * Важно про смешивание: BlendMode майнкрафта помнит последний применённый режим и пропускает повторную установку.
  * Если после кадра вызвать RenderSystem.disableBlend(), то со второго кадра смешивание шейдера не включается и
  * всё рисуется без прозрачности (чёрное небо, чёрные облака). Поэтому смешивание задаётся явно перед каждым выводом.
@@ -92,6 +96,7 @@ public final class CloudRenderer {
     private static float sTemp = 10.0F;
     private static float sWindMs = 3.0F;
     private static float sWindFrom = 270.0F;
+    private static float sOver;
 
     private static boolean frameReady;
     private static boolean fHigh;
@@ -198,9 +203,9 @@ public final class CloudRenderer {
         long dayTime = lv == null ? -1L : lv.getDayTime();
         double starB = lv == null ? -1.0D : lv.getStarBrightness(1.0F);
         String base = String.format(java.util.Locale.ROOT,
-                "Небо: failed=%b shellsFailed=%b ошибка=%s | кадров купол=%d оболочек=%d квадов=%d оболочек=%d rMax=%.0f | покрытие=%.2f слой y=%.0f..%.0f камера y=%.0f гроза=%.2f перистые=%.2f погода=%b",
+                "Небо: failed=%b shellsFailed=%b ошибка=%s | кадров купол=%d оболочек=%d квадов=%d оболочек=%d rMax=%.0f | покрытие=%.2f затянутость в дождь=%.2f слой y=%.0f..%.0f камера y=%.0f гроза=%.2f перистые=%.2f погода=%b",
                 failed, shellsFailed, lastError, domeFrames, shellFrames, lastQuads, shellR.length,
-                fRMax, fCover, fBase, fBase + fThick, fCamY, fStorm, fCirrus, SkyWeatherState.valid());
+                fRMax, fCover, sOver, fBase, fBase + fThick, fCamY, fStorm, fCirrus, SkyWeatherState.valid());
         String sky = String.format(java.util.Locale.ROOT,
                 " || время суток (тики)=%d высота солнца=%.2f луны=%.2f яркость звёзд=%.2f цвет неба=%.2f/%.2f/%.2f SkyCapture=%b",
                 dayTime % 24000L, F_SUN.y, F_MOON.y, starB, fSkyR, fSkyG, fSkyB, SkyCapture.ready());
@@ -343,6 +348,10 @@ public final class CloudRenderer {
             float dAng = ((tWindFrom - sWindFrom + 540.0F) % 360.0F) - 180.0F;
             sWindFrom = (sWindFrom + dAng * k + 360.0F) % 360.0F;
 
+            // Затянутость в дождь: плавно (около 5 с), чтобы мелкие скачки погоды не моргали
+            float overT = (float) smoothstep(0.05D, 0.60D, Math.max(rain, 0.8F * thunder));
+            sOver += (overT - sOver) * (float) Math.min(1.0D, dt / 5.0D);
+
             double to = Math.toRadians(sWindFrom + 180.0D);
             double speed = Math.max(WIND_MIN, sWindMs * WIND_VISUAL);
             windX = (windX + Math.sin(to) * speed * dt) % 100000.0D;
@@ -353,13 +362,16 @@ public final class CloudRenderer {
                 eff = Math.max(eff, 0.55D + 0.35D * rain);
             }
             double thick = smoothstep(0.55D, 0.92D, eff);
+            thick = Math.max(thick, 0.85D * sOver);
             fBase = lerp(240.0D, 214.0D, thick);
             fThick = lerp(46.0D, 96.0D, thick);
-            fDensity = 1.0D;
+            fDensity = 1.0D + 0.45D * sOver;
             fExt = lerp(0.034D, 0.050D, thick);
-            fStorm = clamp(Math.max(rain * 0.8D, thunder) + thick * 0.22D, 0.0D, 1.0D);
+            fStorm = clamp(Math.max(rain * 0.8D, thunder) + thick * 0.22D + 0.12D * sOver, 0.0D, 1.0D);
             fCirrus = clamp(1.0D - eff * 1.35D, 0.0D, 1.0D) * 0.85D * (0.4D + 0.6D * sHum);
-            fCover = clamp(Math.pow(eff, 0.9D) + 0.12D * thick, 0.0D, 1.0D);
+            double cov = clamp(Math.pow(eff, 0.9D) + 0.12D * thick, 0.0D, 1.0D);
+            // 0..1 - обычное покрытие, до 2.0 - сплошная дождевая облачность (шейдеры снижают порог шума)
+            fCover = cov * (1.0D - sOver) + 2.0D * sOver;
             fHalo = (sTemp < -10.0F && sHum > 0.7F && eff < 0.75D)
                     ? Math.min(1.0D, (-10.0D - sTemp) / 15.0D) * 0.8D : 0.0D;
 

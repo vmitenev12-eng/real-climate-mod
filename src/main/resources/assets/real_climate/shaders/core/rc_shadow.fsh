@@ -213,12 +213,13 @@ void main() {
     bool recvIn = inVox(gStart);
     int nb = int(uShadow.w);
     vec3 roBox = rel + vec3(0.0, 0.06, 0.0);
+    float ignP = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
 
     float shadow = 0.0;
     float cloudSh = 0.0;
 
     if (sunOn) {
-        float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+        float ign = ignP;
         float ign2 = fract(ign * 7.3137 + 0.3719);
         vec3 up = abs(L.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
         vec3 T = normalize(cross(up, L));
@@ -296,6 +297,7 @@ void main() {
         }
     }
 
+    // ---------- точечные источники света: мягкая тень (светило - шар радиусом ~0.4 блока, по два луча на пиксель) ----------
     float tsum = 0.0;
     float tocc = 0.0;
     float torchSh = 0.0;
@@ -317,7 +319,23 @@ void main() {
             vec3 dn = d / dl;
             float occ = 0.0;
             if (recvIn && inVox(lp - uVoxOrg.xyz)) {
-                occ = traceVox(start, safeDir(dn), dl - 0.6);
+                float n1 = fract(ignP + 0.38196601 * float(i));
+                float n2 = fract(n1 * 7.3137 + 0.3719);
+                float n3 = fract(n2 * 5.1731 + 0.6180);
+                float a1 = n1 * 6.2831853;
+                vec3 j1 = vec3(cos(a1) * sqrt(n2), n3 - 0.5, sin(a1) * sqrt(n2)) * 0.42;
+                float n4 = fract(n1 + 0.5);
+                float n5 = fract(n4 * 7.3137 + 0.3719);
+                float n6 = fract(n5 * 5.1731 + 0.6180);
+                float a2 = n4 * 6.2831853;
+                vec3 j2 = vec3(cos(a2) * sqrt(n5), n6 - 0.5, sin(a2) * sqrt(n5)) * 0.42;
+                vec3 d1 = lp + j1 - start;
+                vec3 d2 = lp + j2 - start;
+                float l1 = length(d1);
+                float l2 = length(d2);
+                float o1 = traceVox(start, safeDir(d1 / max(l1, 0.01)), l1 - 0.6);
+                float o2 = traceVox(start, safeDir(d2 / max(l2, 0.01)), l2 - 0.6);
+                occ = 0.5 * (o1 + o2);
             }
             if (scr) {
                 occ = max(occ, smoothstep(0.08, -0.10, dot(nrm, dn)) * 0.6);
@@ -331,7 +349,7 @@ void main() {
                     int o = b * 6;
                     vec3 bmin = vec3(uBoxes[o], uBoxes[o + 1], uBoxes[o + 2]);
                     vec3 bmax = vec3(uBoxes[o + 3], uBoxes[o + 4], uBoxes[o + 5]);
-                    occ = max(occ, rayBox(roBox, rd, bmin, bmax, dl - 0.5) * 0.85);
+                    occ = max(occ, rayBox(roBox, rd, bmin - vec3(0.12), bmax + vec3(0.12), dl - 0.5) * 0.85);
                 }
             }
             tsum += att;
@@ -343,10 +361,10 @@ void main() {
     }
 
     float tlit = clamp((tsum - tocc) * 1.4, 0.0, 1.0);
-    // тени от неба чуть усилены (x1.2)
     float aSun = sunOn ? min(max(shadow, cloudSh * 0.85) * uShadow.x * 1.2, 0.85) * uLight.w * uLayer.z : 0.0;
     aSun *= (1.0 - 0.85 * tlit);
-    float aTorch = torchSh * 0.75 * (1.0 - clamp(uLight.w * 1.1, 0.0, 0.8));
+    // внутри помещений (uLayer.z мало) дневной свет не гасит тени от факелов
+    float aTorch = torchSh * 0.95 * (1.0 - clamp(uLight.w * 1.1, 0.0, 0.8) * uLayer.z);
     float a = max(aSun, aTorch) * fade;
     if (a < 0.004) {
         discard;

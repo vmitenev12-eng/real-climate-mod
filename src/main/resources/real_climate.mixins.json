@@ -6,6 +6,7 @@
   "refmap": "real_climate.refmap.json",
   "mixins": [
     "MixinBiome",
+    "MixinLevelWeather",
     "MixinMobSun"
   ],
   "client": [

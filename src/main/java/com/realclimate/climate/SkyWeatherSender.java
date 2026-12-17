@@ -9,7 +9,7 @@ import net.minecraftforge.event.entity.player.PlayerEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 
-/** Раз в 5 секунд и при входе шлёт каждому игроку живые данные неба для его широты и долготы. */
+/** Раз в 5 секунд и при входе шлёт каждому игроку живые данные неба и осадков для его широты и долготы. */
 @Mod.EventBusSubscriber(modid = RealClimate.MODID)
 public final class SkyWeatherSender {
     private SkyWeatherSender() {
@@ -20,8 +20,9 @@ public final class SkyWeatherSender {
         double lon = Geo.longitude(p.getX(), ClimateConfig.scale());
         double[] w = SkyWeatherService.now(lat, lon);
         PacketSkyWeather packet = w == null
-                ? new PacketSkyWeather(-1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F)
-                : new PacketSkyWeather((float) w[0], (float) w[1], (float) w[2], (float) w[3], (float) w[4], (float) w[5]);
+                ? new PacketSkyWeather(-1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F)
+                : new PacketSkyWeather((float) w[0], (float) w[1], (float) w[2], (float) w[3], (float) w[4], (float) w[5],
+                        (float) w[6], (float) w[7]);
         ModMessages.sendToPlayer(p, packet);
     }
 

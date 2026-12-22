@@ -11,8 +11,8 @@ import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 
 /**
- * /rcweather: показывает, какую погоду видит мод (код WMO из Open-Meteo) в якорной точке мира и в месте игрока,
- * что из этого выводится (дождь/гроза) и что сейчас реально идёт в игре. Чтобы сравнить с прогнозом.
+ * /rcweather: показывает, какую погоду видит мод в месте игрока (осадки и гроза, которые показываются ему) и код
+ * WMO в якорной точке (по нему идёт общая погода сервера). Чтобы сравнить с прогнозом.
  */
 @Mod.EventBusSubscriber(modid = RealClimate.MODID)
 public final class WeatherDebugCommand {
@@ -45,8 +45,7 @@ public final class WeatherDebugCommand {
         } else {
             name = "гроза";
         }
-        return "WMO " + c + " (" + name + ") -> дождь=" + RealTimeService.wantsRain(c)
-                + " гроза=" + RealTimeService.wantsThunder(c);
+        return "WMO " + c + " (" + name + ")";
     }
 
     @SubscribeEvent
@@ -54,20 +53,27 @@ public final class WeatherDebugCommand {
         e.getDispatcher().register(Commands.literal("rcweather").executes(ctx -> {
             ServerLevel lv = ctx.getSource().getLevel();
             double scale = ClimateConfig.scale();
-            double aLat = Geo.latitude(lv.getSharedSpawnPos().getZ(), scale);
-            double aLon = RealTimeService.anchorLongitudeNow();
             StringBuilder sb = new StringBuilder();
-            sb.append(String.format(java.util.Locale.ROOT,
-                    "Якорь (по нему идёт погода всего мира): %.2f°, %.2f° - %s",
-                    aLat, aLon, describe(WeatherService.weatherCode(aLat, aLon))));
             if (ctx.getSource().getEntity() instanceof ServerPlayer p) {
                 double lat = Geo.latitude(p.getZ(), scale);
                 double lon = Geo.longitude(p.getX(), scale);
-                sb.append(String.format(java.util.Locale.ROOT,
-                        "\nВы: %.2f°, %.2f° - %s", lat, lon, describe(WeatherService.weatherCode(lat, lon))));
+                double[] w = SkyWeatherService.now(lat, lon);
+                if (w == null) {
+                    sb.append(String.format(java.util.Locale.ROOT,
+                            "Вы: %.2f°, %.2f° - данных пока нет", lat, lon));
+                } else {
+                    sb.append(String.format(java.util.Locale.ROOT,
+                            "Вы: %.2f°, %.2f° - облачность %.0f%%, осадки в игре %.2f (0 нет, ~0.25 морось, ~0.75 дождь), гроза %.0f, %.1f°C",
+                            lat, lon, w[0] * 100.0, w[6], w[7], w[5]));
+                }
             }
+            double aLat = Geo.latitude(lv.getSharedSpawnPos().getZ(), scale);
+            double aLon = RealTimeService.anchorLongitudeNow();
             sb.append(String.format(java.util.Locale.ROOT,
-                    "\nСейчас в игре: дождь=%b гроза=%b, ванильный цикл погоды=%b",
+                    "\nЯкорь (общая погода сервера): %.2f°, %.2f° - %s",
+                    aLat, aLon, describe(WeatherService.weatherCode(aLat, aLon))));
+            sb.append(String.format(java.util.Locale.ROOT,
+                    "\nСервер: дождь=%b гроза=%b, ванильный цикл погоды=%b",
                     lv.isRaining(), lv.isThundering(),
                     lv.getGameRules().getBoolean(GameRules.RULE_WEATHER_CYCLE)));
             ctx.getSource().sendSuccess(() -> Component.literal(sb.toString()), false);

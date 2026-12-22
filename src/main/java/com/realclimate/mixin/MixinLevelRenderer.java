@@ -179,6 +179,9 @@ public class MixinLevelRenderer {
         double phase = ((daysSinceNew % SYNODIC_MONTH) + SYNODIC_MONTH) % SYNODIC_MONTH / SYNODIC_MONTH;
         float elongationDeg = (float) -((phase - 0.5D) * 360.0D);
         poseStack.mulPose(Axis.XP.rotationDegrees(elongationDeg));
+        // Разворачиваем диск вокруг его оси, чтобы освещённый край смотрел в сторону солнца (вдоль пути светил),
+        // а не поперёк него, как у ванильной текстуры. Центр диска при этом не сдвигается.
+        poseStack.mulPose(Axis.YP.rotationDegrees(-90.0F));
 
         float sunHeight = Mth.cos(mc.level.getTimeOfDay(partialTick) * ((float) Math.PI * 2F));
         float daylight = Mth.clamp(sunHeight * 2.0F + 0.5F, 0.0F, 1.0F);

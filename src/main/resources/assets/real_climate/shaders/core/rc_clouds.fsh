@@ -186,6 +186,17 @@ void main() {
     float skyA = clamp(glow * 0.85 + haze, 0.0, 0.85);
     vec3 skyC = gc * glow * 0.85 + vec3(0.72, 0.82, 0.95) * haze;
 
+    // Сплошная облачность в дождь: оболочки в мире занимают ограниченную дальность, и по горизонту оставался пропуск.
+    // Добавляем в куполе дальнюю облачную пелену: почти непрозрачная у горизонта и слегка подкладка выше.
+    float over = clamp(uCloud.x - 1.0, 0.0, 1.0);
+    if (over > 0.0) {
+        float lowF = 1.0 - smoothstep(0.03, 0.45, dir.y);
+        float oa = over * (0.10 + 0.88 * lowF);
+        vec3 oc = (gAmbTop * 1.02 + gLightCol * gLightI * 0.05) * oa;
+        skyC = oc + (1.0 - oa) * skyC;
+        skyA = oa + (1.0 - oa) * skyA;
+    }
+
     float cirrA = 0.0;
     vec3 cirrC = vec3(0.0);
     if (dir.y > 0.02 && uCloud2.y > 0.01) {

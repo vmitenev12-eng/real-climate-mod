@@ -21,6 +21,9 @@ import net.minecraftforge.fml.common.Mod;
  */
 @Mod.EventBusSubscriber(modid = RealClimate.MODID)
 public final class RealTimeService {
+    /** Длительность погодного состояния, тики: намного дольше периода опроса, чтобы ванильный таймер не ломал дождь. */
+    private static final int WEATHER_HOLD_TICKS = 1_000_000;
+
     private static MinecraftServer server;
     private static double anchorLongitude = Double.NaN;
 
@@ -38,6 +41,17 @@ public final class RealTimeService {
     /** Сервер для смежных сервисов (таяние снега и т.п.). */
     public static MinecraftServer server() {
         return server;
+    }
+
+    /** Дождь (или снег) по коду погоды WMO из Open-Meteo. */
+    public static boolean wantsRain(int code) {
+        return code >= 95 || (code >= 51 && code <= 67)
+                || (code >= 71 && code <= 77) || (code >= 80 && code <= 82)
+                || (code >= 85 && code <= 86);
+    }
+
+    public static boolean wantsThunder(int code) {
+        return code >= 95;
     }
 
     /** Локальное солнечное время в точке, час (0..24). */
@@ -101,8 +115,7 @@ public final class RealTimeService {
         // Небо у каждого игрока — своё: раз в секунду шлём ему «время неба»
         // для его широты/долготы (SolarService растягивает световой день на
         // 0..12000 тиков, ночь — на 12000..24000). Фаза Луны — реальная (MoonService добавляет
-        // «номер дня»). Пакет уходит после ванильной рассылки мирового времени в этом же тике,
-        // поэтому побеждает наш. Мировое время по-прежнему ведёт якорь (его слышат расписания
+        // «номер дня»). Мировое время по-прежнему ведёт якорь (его слышат расписания
         // жителей и прочая якорная логика), а освещённость, спавн, горение нежити и сон
         // уже считаются по местному солнцу точки (MixinLevelReader и др.).
         for (ServerPlayer p : server.getPlayerList().getPlayers()) {
@@ -120,12 +133,19 @@ public final class RealTimeService {
             double aLon = Double.isNaN(anchorLongitude) ? resolveAnchor() : anchorLongitude;
             Integer code = WeatherService.weatherCode(aLat, aLon);
             if (code != null) {
-                boolean wantRain = code >= 95 || (code >= 51 && code <= 67)
-                        || (code >= 71 && code <= 77) || (code >= 80 && code <= 82)
-                        || (code >= 85 && code <= 86);
-                boolean wantThunder = code >= 95;
+                // Ванильный цикл погоды выключаем: раньше мы выставляли дождю 6000 тиков (5 минут), после чего
+                // ванильный таймер выключал его и через несколько секунд мы включали его обратно - это и были
+                // «вспышки конца дождя». Случайная смена ванильным циклом тоже исключена.
+                GameRules.BooleanValue cycle = overworld.getGameRules().getRule(GameRules.RULE_WEATHER_CYCLE);
+                if (cycle.get()) {
+                    cycle.set(false, server);
+                }
+                boolean wantRain = wantsRain(code);
+                boolean wantThunder = wantsThunder(code);
                 if (wantRain != overworld.isRaining() || wantThunder != overworld.isThundering()) {
-                    overworld.setWeatherParameters(wantRain ? 0 : 6000, wantRain ? 6000 : 0,
+                    overworld.setWeatherParameters(
+                            wantRain ? 0 : WEATHER_HOLD_TICKS,
+                            wantRain ? WEATHER_HOLD_TICKS : 0,
                             wantRain, wantThunder);
                 }
             }
@@ -162,5 +182,10 @@ public final class RealTimeService {
         } catch (NumberFormatException ignored) {
             return Geo.longitude(server.overworld().getSharedSpawnPos().getX(), ClimateConfig.scale());
         }
+    }
+
+    /** Долгота якорной точки для диагностики (команда /rcweather). */
+    public static double anchorLongitudeNow() {
+        return Double.isNaN(anchorLongitude) ? (server == null ? 0.0 : resolveAnchor()) : anchorLongitude;
     }
 }
